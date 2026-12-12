@@ -26,6 +26,22 @@ typedef NS_ENUM(NSInteger, NFCForgeAntenna) {
 @property (nonatomic, copy, nullable) NSData *customECP;
 @end
 
+typedef NS_ENUM(NSInteger, NFCForgeCloneMode) {
+    NFCForgeCloneModeAuto = 0,          // Infer from source entry (CUID for MIFARE/4B UID, NTAG for pages, ISO15693 for blocks)
+    NFCForgeCloneModeMifareCUID = 1,    // MIFARE Classic 1K/4K -> CUID (Gen2) / FUID / UFUID blank card
+    NFCForgeCloneModeNTAGPages = 2,     // NTAG21x / Ultralight -> blank NTAG/Ultralight (page 4+, optional magic UID pages 0..2)
+    NFCForgeCloneModeISO15693 = 3,      // ISO 15693 -> blank ISO 15693 tag blocks
+};
+
+@interface NFCForgeCloneOptions : NSObject
+@property (nonatomic) NFCForgeCloneMode mode;
+@property (nonatomic) NFCForgeAntenna antenna;
+@property (nonatomic) BOOL writeBlock0UID;      // CUID Block 0 (auto-BCC0) or magic NTAG UID pages 0..2
+@property (nonatomic) BOOL writeDataBlocks;     // Write all dumped data blocks / pages
+@property (nonatomic) BOOL writeSectorTrailers; // MIFARE sector trailers (validated Access Bits required)
+@property (nonatomic, copy, nullable) NSArray<NSData *> *targetBlankKeys;
+@end
+
 @interface NFCForgeClient : NSObject
 
 + (instancetype)sharedClient;
@@ -92,6 +108,12 @@ typedef NS_ENUM(NSInteger, NFCForgeAntenna) {
           formatFirst:(BOOL)formatFirst
              lockCard:(BOOL)lockCard
            completion:(void (^)(BOOL success, NFCForgeTagEntry * _Nullable tag, NSError * _Nullable error))completion;
+
+// Clone a saved/read tag entry onto a compatible blank/magic card (CUID/FUID MIFARE, NTAG/Ultralight, ISO 15693)
+- (void)cloneTagEntry:(NFCForgeTagEntry *)sourceEntry
+              options:(NFCForgeCloneOptions *)options
+             progress:(nullable void (^)(NSString *logLine))progress
+           completion:(void (^)(BOOL success, NSString *summary, NSError * _Nullable error))completion;
 
 // ============================================================================
 // 4. Emulation (NDEF Type 4 Tag, ISO-DEP HCE, Extended NCI Listen A/B/F)

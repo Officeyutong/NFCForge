@@ -55,6 +55,10 @@ static void printUsage(void) {
         "  transceive <hex1> [hex2 ...]          Send unfiltered raw APDU/frames [--magsafe] [--frame-rf] [--extended]\n"
         "  mifare-dump [--keys <hex,...>] [--save <name>]\n"
         "                                        MIFARE Classic 1K/4K Auth + Sector Dump (via NFCForgeNFCD)\n"
+        "  clone    (--from <name/id> | --uid <hex> [--sak <hex>] [--atqa <hex>])\n"
+        "           [--mode auto|cuid|ntag|15693] [--no-uid] [--uid-only] [--write-trailers]\n"
+        "           [--keys <hex,...>] [--magsafe]\n"
+        "                                        Clone saved card/UID onto CUID(Gen2)/FUID, NTAG/UL, or ISO 15693 blank\n"
         "  write-ndef --uri <url> | --text <str> [--lang en] | --wifi <ssid>:<pass> | --raw <hex>\n"
         "             [--format] [--lock]\n"
         "  emu-ndef   --uri <url> | --text <str> | --raw <hex> [--writable]\n"
@@ -340,6 +344,74 @@ int main(int argc, const char *argv[]) {
             }];
             pumpRunLoopUntilDone(^BOOL{ return done; });
             return 0;
+        }
+
+        if ([cmd isEqualToString:@"clone"]) {
+            NSString *fromRef = nil, *rawUID = nil, *sak = nil, *atqa = nil;
+            NFCForgeCloneOptions *opts = [[NFCForgeCloneOptions alloc] init];
+            NSMutableArray<NSData *> *targetKeys = [NSMutableArray array];
+            for (NSUInteger i = 0; i < rest.count; i++) {
+                NSString *a = rest[i];
+                if ([a isEqualToString:@"--from"] && i + 1 < rest.count) fromRef = rest[++i];
+                else if ([a isEqualToString:@"--uid"] && i + 1 < rest.count) rawUID = rest[++i];
+                else if ([a isEqualToString:@"--sak"] && i + 1 < rest.count) sak = rest[++i];
+                else if ([a isEqualToString:@"--atqa"] && i + 1 < rest.count) atqa = rest[++i];
+                else if ([a isEqualToString:@"--magsafe"]) opts.antenna = NFCForgeAntennaMagSafe;
+                else if ([a isEqualToString:@"--no-uid"]) opts.writeBlock0UID = NO;
+                else if ([a isEqualToString:@"--uid-only"]) opts.writeDataBlocks = NO;
+                else if ([a isEqualToString:@"--write-trailers"]) opts.writeSectorTrailers = YES;
+                else if ([a isEqualToString:@"--mode"] && i + 1 < rest.count) {
+                    NSString *m = rest[++i].lowercaseString;
+                    if ([m isEqualToString:@"cuid"] || [m isEqualToString:@"mifare"]) opts.mode = NFCForgeCloneModeMifareCUID;
+                    else if ([m isEqualToString:@"ntag"] || [m isEqualToString:@"ul"]) opts.mode = NFCForgeCloneModeNTAGPages;
+                    else if ([m isEqualToString:@"15693"]) opts.mode = NFCForgeCloneModeISO15693;
+                    else opts.mode = NFCForgeCloneModeAuto;
+                } else if ([a isEqualToString:@"--keys"] && i + 1 < rest.count) {
+                    for (NSString *k in [rest[++i] componentsSeparatedByString:@","]) {
+                        NSData *kd = [NFCForgeClient dataFromHexString:k];
+                        if (kd.length == 6) [targetKeys addObject:kd];
+                    }
+                }
+            }
+            if (targetKeys.count > 0) opts.targetBlankKeys = targetKeys;
+
+            NFCForgeTagEntry *src = nil;
+            if (fromRef.length > 0) {
+                NFCForgeVault *v = [NFCForgeVault sharedVault];
+                src = [v entryWithID:fromRef] ?: [v entryWithName:fromRef];
+                if (!src) {
+                    fprintf(stderr, "ERROR: Vault entry '%s' not found.\n", fromRef.UTF8String);
+                    return 1;
+                }
+            } else if (rawUID.length > 0) {
+                src = [[NFCForgeTagEntry alloc] init];
+                src.name = [NSString stringWithFormat:@"Custom UID [%@]", rawUID];
+                src.uidHex = rawUID;
+                if (sak.length) src.sakHex = sak;
+                if (atqa.length) src.atqaHex = atqa;
+                opts.writeDataBlocks = NO;
+            } else {
+                fprintf(stderr, "Usage: nfcforge clone --from <vault_name_or_id> | --uid <8_hex> [--mode auto|cuid|ntag|15693]\n");
+                return 1;
+            }
+            fprintf(stderr, "[NFCForge] Cloning '%s' (UID=%s, writeUID=%d, writeData=%d, trailers=%d)... Hold blank card steady on antenna.\n",
+                    src.name.UTF8String, src.uidHex.UTF8String, opts.writeBlock0UID, opts.writeDataBlocks, opts.writeSectorTrailers);
+            __block BOOL done = NO;
+            __block int exitCode = 0;
+            [client cloneTagEntry:src options:opts progress:^(NSString *line) {
+                fprintf(stderr, "  [CLONE] %s\n", line.UTF8String);
+            } completion:^(BOOL ok, NSString *summary, NSError *err) {
+                if (summary.length) fprintf(stderr, "\n=== 复制结果 ===\n%s\n================\n", summary.UTF8String);
+                if (!ok) {
+                    fprintf(stderr, "ERROR: %s\n", err ? err.localizedDescription.UTF8String : "Clone failed");
+                    exitCode = 1;
+                }
+                printJSON(@{@"ok": @(ok), @"summary": summary ?: @"", @"error": err ? err.localizedDescription : @""});
+                done = YES;
+            }];
+            pumpRunLoopUntilDone(^BOOL{ return done; });
+            [client stopReading];
+            return exitCode;
         }
 
         if ([cmd isEqualToString:@"write-ndef"]) {

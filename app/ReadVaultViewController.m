@@ -318,11 +318,228 @@
 
 @end
 
+#pragma mark - Native Card Cloner Sheet (CUID/FUID MIFARE, NTAG/Ultralight, ISO 15693)
+
+@interface NFCForgeCloneSheetController : UIViewController <UITextFieldDelegate>
+@property (nonatomic, strong) NFCForgeTagEntry *sourceEntry;
+@property (nonatomic) NFCForgeAntenna initialAntenna;
+@property (nonatomic, strong) UISegmentedControl *modeSeg;
+@property (nonatomic, strong) UITextField *uidOverrideField;
+@property (nonatomic, strong) UISwitch *writeUIDSwitch;
+@property (nonatomic, strong) UISwitch *writeDataSwitch;
+@property (nonatomic, strong) UISwitch *writeTrailersSwitch;
+@property (nonatomic, strong) UIButton *cloneBtn;
+@property (nonatomic, strong) UITextView *logView;
+@property (nonatomic) BOOL cloning;
+@end
+
+@implementation NFCForgeCloneSheetController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"复制卡 / 写入白卡";
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"关闭"
+                                                                             style:UIBarButtonItemStylePlain
+                                                                            target:self
+                                                                            action:@selector(closeTap)];
+
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    scroll.alwaysBounceVertical = YES;
+    [self.view addSubview:scroll];
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissKeyboard)];
+    tap.cancelsTouchesInView = NO;
+    [scroll addGestureRecognizer:tap];
+
+    UIStackView *root = [[UIStackView alloc] init];
+    root.axis = UILayoutConstraintAxisVertical;
+    root.spacing = 14;
+    root.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:root];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [root.topAnchor constraintEqualToAnchor:scroll.topAnchor constant:14],
+        [root.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor constant:16],
+        [root.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor constant:-16],
+        [root.bottomAnchor constraintEqualToAnchor:scroll.bottomAnchor constant:-24],
+        [root.widthAnchor constraintEqualToAnchor:scroll.widthAnchor constant:-32],
+    ]];
+
+    // 1. Source card summary
+    NFCForgeTagEntry *src = self.sourceEntry;
+    NSString *srcInfo = [NSString stringWithFormat:
+                         @"源卡名称：%@\n协议：%@\nUID：%@  |  ATQA：%@  SAK：%@\n已转储数据：%lu 块/页%@",
+                         src.name ?: @"未命名",
+                         [NFCForgeTheme chineseTechNameForEntry:src],
+                         [NFCForgeTheme formatSpacedHex:src.uidHex],
+                         src.atqaHex ?: @"-", src.sakHex ?: @"-",
+                         (unsigned long)src.memoryBlocks.count,
+                         src.memoryBlocks.count == 0 ? @"（当前仅克隆 UID；如需克隆全扇区数据，请先用「MIFARE 读取」或开启「读取存储页」扫描源卡）" : @""];
+    UILabel *srcLbl = [[UILabel alloc] init];
+    srcLbl.text = srcInfo;
+    srcLbl.font = [UIFont systemFontOfSize:13];
+    srcLbl.textColor = [UIColor labelColor];
+    srcLbl.numberOfLines = 0;
+    [root addArrangedSubview:[NFCForgeTheme makeSectionCardWithTitle:@"源卡片信息"
+                                                           iconName:@"doc.on.doc.fill"
+                                                               tint:[NFCForgeTheme accentBlue]
+                                                        contentView:srcLbl]];
+
+    // 2. Target blank card options
+    UIStackView *optStack = [[UIStackView alloc] init];
+    optStack.axis = UILayoutConstraintAxisVertical;
+    optStack.spacing = 11;
+
+    self.modeSeg = [[UISegmentedControl alloc] initWithItems:@[@"CUID/FUID (M1)", @"NTAG / UL", @"ISO 15693"]];
+    if (src.technology == 8 || src.technology == 16) self.modeSeg.selectedSegmentIndex = 2;
+    else if (src.tagType == 1 || src.tagType == 14) self.modeSeg.selectedSegmentIndex = 1;
+    else self.modeSeg.selectedSegmentIndex = 0;
+    [self.modeSeg addTarget:self action:@selector(modeChanged) forControlEvents:UIControlEventValueChanged];
+    [optStack addArrangedSubview:self.modeSeg];
+
+    self.uidOverrideField = [NFCForgeTheme makeStyledTextField:@"目标 UID（CUID 为 8 位十六进制 / NTAG 为 14 位）" monospace:YES];
+    self.uidOverrideField.delegate = self;
+    self.uidOverrideField.text = src.uidHex ?: @"";
+    [optStack addArrangedSubview:self.uidOverrideField];
+
+    [optStack addArrangedSubview:[NFCForgeTheme makeSwitchRowWithTitle:@"写入 Block 0 / UID 改卡号"
+                                                              subtitle:@"CUID/FUID 自动重算 BCC0 防变砖；普通标准白卡 UID 只读会跳过"
+                                                             switchOut:&_writeUIDSwitch]];
+    [optStack addArrangedSubview:[NFCForgeTheme makeSwitchRowWithTitle:@"写入全部已转储数据块 / 页面"
+                                                              subtitle:@"同步写入所有已读取的扇区数据块或 NTAG 用户页 (Page 4+)"
+                                                             switchOut:&_writeDataSwitch]];
+    [optStack addArrangedSubview:[NFCForgeTheme makeSwitchRowWithTitle:@"同步写入扇区密钥与控制块 (MIFARE)"
+                                                              subtitle:@"默认关闭以防覆盖白卡密钥；开启后会强校验 Access Bits 防止锁死"
+                                                             switchOut:&_writeTrailersSwitch]];
+
+    self.writeDataSwitch.on = (src.memoryBlocks.count > 0);
+    self.writeTrailersSwitch.on = NO;
+    [self modeChanged];
+
+    self.cloneBtn = [NFCForgeTheme makePrimaryButtonWithTitle:@"开始写入目标白卡"
+                                                     iconName:@"square.and.arrow.down.on.square.fill"
+                                                        color:[NFCForgeTheme accentEmerald]
+                                                       target:self
+                                                       action:@selector(toggleClone)];
+    [optStack addArrangedSubview:self.cloneBtn];
+
+    [root addArrangedSubview:[NFCForgeTheme makeSectionCardWithTitle:@"目标白卡与防变砖设置"
+                                                           iconName:@"shield.checkered"
+                                                               tint:[NFCForgeTheme accentEmerald]
+                                                        contentView:optStack]];
+
+    // 3. Live clone log
+    self.logView = [NFCForgeTheme makeConsoleTextViewWithPlaceholder:@"提示：\n• iPhone 克隆 MIFARE Classic 门禁卡请使用 CUID (Gen2) / FUID / UFUID 白卡（Gen1A 后门卡使用 7-bit 短帧，iPhone 芯片硬件不支持）。\n• 写入顺序：先写数据扇区，最后写 Block 0 并回读校验，最大限度保护白卡不变砖。\n\n点击上方按钮后，将空白卡贴紧手机天线保持 2 秒…" height:200];
+    [root addArrangedSubview:[NFCForgeTheme makeSectionCardWithTitle:@"写卡实时日志"
+                                                           iconName:@"terminal.fill"
+                                                               tint:[NFCForgeTheme accentCyan]
+                                                        contentView:self.logView]];
+}
+
+- (void)dismissKeyboard { [self.view endEditing:YES]; }
+- (BOOL)textFieldShouldReturn:(UITextField *)textField { [textField resignFirstResponder]; return YES; }
+
+- (void)modeChanged {
+    NSInteger idx = self.modeSeg.selectedSegmentIndex;
+    self.writeUIDSwitch.on = (idx == 0); // Default ON for CUID/FUID, OFF for standard NTAG/15693
+    self.writeTrailersSwitch.enabled = (idx == 0);
+}
+
+- (void)appendLog:(NSString *)line {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.logView.text = [self.logView.text stringByAppendingFormat:@"%@\n", line];
+        [self.logView scrollRangeToVisible:NSMakeRange(self.logView.text.length, 0)];
+    });
+}
+
+- (void)updateCloneButtonUI {
+    UIButtonConfiguration *cfg = self.cloneBtn.configuration;
+    if (self.cloning) {
+        cfg.baseBackgroundColor = [NFCForgeTheme accentCoral];
+        cfg.image = [UIImage systemImageNamed:@"stop.fill"];
+        cfg.attributedTitle = [[NSAttributedString alloc] initWithString:@"取消等待白卡"
+                                                              attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]}];
+    } else {
+        cfg.baseBackgroundColor = [NFCForgeTheme accentEmerald];
+        cfg.image = [UIImage systemImageNamed:@"square.and.arrow.down.on.square.fill"];
+        cfg.attributedTitle = [[NSAttributedString alloc] initWithString:@"开始写入目标白卡"
+                                                              attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]}];
+    }
+    self.cloneBtn.configuration = cfg;
+}
+
+- (void)toggleClone {
+    [self.view endEditing:YES];
+    if (self.cloning) {
+        [[NFCForgeClient sharedClient] stopReading];
+        self.cloning = NO;
+        [self updateCloneButtonUI];
+        [self appendLog:@"[已取消写卡]"];
+        return;
+    }
+
+    // Build a shallow copy of sourceEntry with any UID override applied
+    NFCForgeTagEntry *srcCopy = [NFCForgeTagEntry fromDictionary:[self.sourceEntry toDictionary]] ?: self.sourceEntry;
+    NSString *overrideUID = [[[[self.uidOverrideField.text ?: @"" stringByReplacingOccurrencesOfString:@" " withString:@""]
+                               stringByReplacingOccurrencesOfString:@":" withString:@""]
+                              stringByReplacingOccurrencesOfString:@"-" withString:@""] uppercaseString];
+    if (overrideUID.length > 0) srcCopy.uidHex = overrideUID;
+
+    NFCForgeCloneOptions *opts = [[NFCForgeCloneOptions alloc] init];
+    opts.antenna = self.initialAntenna;
+    NSInteger idx = self.modeSeg.selectedSegmentIndex;
+    opts.mode = (idx == 0) ? NFCForgeCloneModeMifareCUID : ((idx == 1) ? NFCForgeCloneModeNTAGPages : NFCForgeCloneModeISO15693);
+    opts.writeBlock0UID = self.writeUIDSwitch.isOn;
+    opts.writeDataBlocks = self.writeDataSwitch.isOn;
+    opts.writeSectorTrailers = self.writeTrailersSwitch.isOn;
+
+    self.cloning = YES;
+    [self updateCloneButtonUI];
+    [NFCForgeTheme hapticMedium];
+    self.logView.text = @"[等待贴靠目标白卡，请紧贴天线不要移动…]\n";
+
+    __weak typeof(self) weakSelf = self;
+    [[NFCForgeClient sharedClient] cloneTagEntry:srcCopy
+                                         options:opts
+                                        progress:^(NSString *line) {
+        [weakSelf appendLog:[NSString stringWithFormat:@"• %@", line]];
+    } completion:^(BOOL ok, NSString *summary, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            weakSelf.cloning = NO;
+            [weakSelf updateCloneButtonUI];
+            if (summary.length) [weakSelf appendLog:[NSString stringWithFormat:@"\n%@", summary]];
+            if (ok) {
+                [NFCForgeTheme hapticSuccess];
+            } else {
+                [NFCForgeTheme hapticError];
+                if (err) [weakSelf appendLog:[NSString stringWithFormat:@"[错误] %@", err.localizedDescription]];
+            }
+        });
+    }];
+}
+
+- (void)closeTap {
+    if (self.cloning) [[NFCForgeClient sharedClient] stopReading];
+    [self.view endEditing:YES];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
 #pragma mark - ReadVaultViewController
 
 @interface ReadVaultViewController () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) NFCForgeCardVisualView *heroCard;
 @property (nonatomic, strong) UIButton *quickEmulateBtn;
+@property (nonatomic, strong) UIButton *quickCloneBtn;
 @property (nonatomic, strong) UIButton *quickInspectBtn;
 @property (nonatomic, strong) UIButton *quickSaveBtn;
 
@@ -400,9 +617,11 @@
     quickRow.spacing = 8;
 
     self.quickEmulateBtn = [NFCForgeTheme makeChipButtonWithTitle:@"一键模拟" color:[NFCForgeTheme accentAmber] target:self action:@selector(emulateSelectedCard)];
+    self.quickCloneBtn   = [NFCForgeTheme makeChipButtonWithTitle:@"复制写卡" color:[NFCForgeTheme accentPurple] target:self action:@selector(presentCloneSheet)];
     self.quickInspectBtn = [NFCForgeTheme makeChipButtonWithTitle:@"卡片详情" color:[NFCForgeTheme accentBlue] target:self action:@selector(showInspectorSheet)];
     self.quickSaveBtn    = [NFCForgeTheme makeChipButtonWithTitle:@"存入卡包" color:[NFCForgeTheme accentEmerald] target:self action:@selector(saveLastTag)];
     [quickRow addArrangedSubview:self.quickEmulateBtn];
+    [quickRow addArrangedSubview:self.quickCloneBtn];
     [quickRow addArrangedSubview:self.quickInspectBtn];
     [quickRow addArrangedSubview:self.quickSaveBtn];
     [root addArrangedSubview:quickRow];
@@ -544,9 +763,11 @@
 - (void)updateQuickButtons {
     BOOL hasCard = (self.lastEntry != nil);
     self.quickEmulateBtn.enabled = hasCard;
+    self.quickCloneBtn.enabled = hasCard;
     self.quickInspectBtn.enabled = (hasCard || self.lastRawInspectorText.length > 0);
     self.quickSaveBtn.enabled = hasCard;
     self.quickEmulateBtn.alpha = hasCard ? 1.0 : 0.45;
+    self.quickCloneBtn.alpha = hasCard ? 1.0 : 0.45;
     self.quickInspectBtn.alpha = self.quickInspectBtn.enabled ? 1.0 : 0.45;
     self.quickSaveBtn.alpha = hasCard ? 1.0 : 0.45;
 }
@@ -703,6 +924,22 @@
             [weakSelf updateQuickButtons];
         });
     }];
+}
+
+- (void)presentCloneSheet {
+    if (!self.lastEntry) return;
+    if (self.scanning) {
+        [[NFCForgeClient sharedClient] stopReading];
+        self.scanning = NO;
+        [self updateScanButtonUI];
+    }
+    [NFCForgeTheme hapticLight];
+    NFCForgeCloneSheetController *vc = [[NFCForgeCloneSheetController alloc] init];
+    vc.sourceEntry = self.lastEntry;
+    vc.initialAntenna = (self.antennaSeg.selectedSegmentIndex == 1) ? NFCForgeAntennaMagSafe : NFCForgeAntennaPrimary;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)emulateSelectedCard {
@@ -1066,7 +1303,13 @@
         done(YES);
     }];
     emu.backgroundColor = [NFCForgeTheme accentAmber];
-    return [UISwipeActionsConfiguration configurationWithActions:@[del, emu]];
+    UIContextualAction *cln = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal title:@"复制" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+        self.lastEntry = e;
+        [self presentCloneSheet];
+        done(YES);
+    }];
+    cln.backgroundColor = [NFCForgeTheme accentPurple];
+    return [UISwipeActionsConfiguration configurationWithActions:@[del, emu, cln]];
 }
 
 @end

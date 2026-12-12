@@ -15,7 +15,10 @@ Dual-antenna jailbroken iOS NFC suite combining a native UIKit app, CLI engine, 
    - 支持手动输入三要素或直接粘贴 TD3/TD1 机读码（MRZ），读取 `EF.CardAccess`、`EF.COM`、`DG1`（身份资料）、`DG2`（芯片内高清 JPEG/JP2 证件照，支持导出）、`DG11`（本国语言姓名/出生地）、`DG12`（签发机关/日期）与 `EF.SOD`。
 3. **中国二代身份证芯片读取 (`nfcforge cnid`)**
    - 通过 `NFCForgeNFCD` 启用 `ISO 14443-3B` / `Frame RF`，读取 8 字节芯片唯一 DN 码（`00 36 00 00 08`）与 `PUPI / AppData`（姓名/照片受公安部物理 SAM 模组加密，离线仅可读取 DN 码与底层参数）。
-4. **写入、原始 APDU 控制台与卡模拟 (`Write & APDU` / `Emulate`)**
+4. **复制卡 / 写入白卡 (`复制写卡` / `nfcforge clone`)**
+   - 支持将卡包内卡片或自定义 UID 克隆写入 **CUID (Gen2) / FUID / UFUID** MIFARE Classic 白卡（先写数据扇区、最后写自动重算 BCC0 的 Block 0 并回读校验，可选写入强校验 Access Bits 的扇区密钥块防锁死）。
+   - 支持 **NTAG21x / Ultralight** 空白卡页面复制（`Page 4+` 用户页，可选尝试写魔术 NTAG UID 页 `0~2` 自动计算 BCC0/BCC1）及 **ISO 15693** 数据块复制。
+5. **写入、原始 APDU 控制台与卡模拟 (`Write & APDU` / `Emulate`)**
    - NDEF 写入（URI / 文本 / Wi-Fi / 原始 Hex / 格式化 / 锁卡）与无过滤原始 APDU/FrameRF 透传。
    - Type 4 NDEF 标签模拟、可编程 ISO-DEP HCE 应答器（自定义 AID、APDU 前缀规则与 ECP 广播）。
    - 通过 `NFCForgeNFCD` 直调 `phLibNfc_Mgt_SetCE_ConfigParams` 配置 NCI Listen A（4/7/10 字节 UID）、Listen B（PUPI/AppData）与 Listen F（IDm/PMm/SysCode）。

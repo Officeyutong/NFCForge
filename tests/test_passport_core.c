@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "NFCForgeCore.h"
 #include "NFCForgePassportCore.h"
 
 static void hex_to_bytes(const char *hex, uint8_t *out, size_t expected) {
@@ -114,6 +115,28 @@ int main(void) {
     nfc_ntag_describe_version(ntag215, ntagDesc, sizeof(ntagDesc));
     assert(strstr(ntagDesc, "NTAG215") != NULL);
 
-    printf("ALL NFCForgePassportCore unit tests PASSED (ICAO 9303 Appendix D + MRZ + DG1 + NTAG)\n");
+    // 5. Anti-brick MIFARE Classic Block 0 & Access Bits + NTAG 7-byte UID pages
+    uint8_t uid4[4] = {0x12, 0x34, 0x56, 0x78};
+    uint8_t atqa[2] = {0x04, 0x00};
+    uint8_t b0[16] = {0};
+    assert(nfc_mifare_build_block0(uid4, 0x08, atqa, NULL, b0));
+    assert(b0[4] == (0x12 ^ 0x34 ^ 0x56 ^ 0x78));
+    assert(nfc_mifare_validate_block0(b0));
+    b0[4] ^= 0xFF;
+    assert(!nfc_mifare_validate_block0(b0));
+
+    uint8_t goodTrailer[16] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF, 0xFF,0x07,0x80,0x69, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
+    uint8_t badTrailer[16]  = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF, 0x00,0x00,0x00,0x69, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
+    assert(nfc_mifare_validate_access_bits(goodTrailer, NULL, NULL, NULL));
+    assert(!nfc_mifare_validate_access_bits(badTrailer, NULL, NULL, NULL));
+
+    uint8_t uid7[7] = {0x04, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6};
+    uint8_t p0[4], p1[4], p2[4];
+    assert(nfc_ntag_build_uid_pages(uid7, p0, p1, p2));
+    assert(p0[3] == (0x88 ^ 0x04 ^ 0xA1 ^ 0xB2));
+    assert(p2[0] == (0xC3 ^ 0xD4 ^ 0xE5 ^ 0xF6));
+    assert(p2[2] == 0x00 && p2[3] == 0x00);
+
+    printf("ALL NFCForgeCore & NFCForgePassportCore unit tests PASSED\n");
     return 0;
 }

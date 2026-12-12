@@ -99,6 +99,17 @@ const uint8_t *nfc_mifare_default_key_at(size_t index);
 // Returns true if complement bits match (valid trailer), false if corrupted.
 bool nfc_mifare_validate_access_bits(const uint8_t trailer[16], uint8_t out_c1[4], uint8_t out_c2[4], uint8_t out_c3[4]);
 
+// Builds a safe 16-byte MIFARE Classic Block 0 with auto-computed BCC0 (uid0^uid1^uid2^uid3).
+// If existing_block0 is non-NULL, preserves its manufacturer bytes [8..15]; otherwise uses standard defaults.
+bool nfc_mifare_build_block0(const uint8_t uid4[4], uint8_t sak, const uint8_t atqa[2],
+                             const uint8_t *existing_block0, uint8_t out_block0[16]);
+
+// Validates Block 0 BCC0 checksum (returns true iff block0[4] == block0[0]^block0[1]^block0[2]^block0[3]).
+bool nfc_mifare_validate_block0(const uint8_t block0[16]);
+
+// Builds NTAG / Ultralight 7-byte UID pages 0, 1, and page 2 (with BCC0, BCC1, internal=0x48, lock=00 00).
+bool nfc_ntag_build_uid_pages(const uint8_t uid7[7], uint8_t out_page0[4], uint8_t out_page1[4], uint8_t out_page2[4]);
+
 // ============================================================================
 // NCI Listen-Mode Parameter Validation
 // ============================================================================

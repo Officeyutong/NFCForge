@@ -483,6 +483,51 @@ bool nfc_mifare_validate_access_bits(const uint8_t trailer[16], uint8_t out_c1[4
     return true;
 }
 
+bool nfc_mifare_build_block0(const uint8_t uid4[4], uint8_t sak, const uint8_t atqa[2],
+                             const uint8_t *existing_block0, uint8_t out_block0[16]) {
+    if (!uid4 || !out_block0) return false;
+    static const uint8_t kDefaultMfr[8] = { 0x88, 0x04, 0x00, 0xC8, 0x01, 0x00, 0x20, 0x00 };
+    memcpy(out_block0, uid4, 4);
+    out_block0[4] = (uint8_t)(uid4[0] ^ uid4[1] ^ uid4[2] ^ uid4[3]); // BCC0
+    out_block0[5] = sak ? sak : 0x08;
+    if (atqa && (atqa[0] != 0 || atqa[1] != 0)) {
+        out_block0[6] = atqa[0];
+        out_block0[7] = atqa[1];
+    } else {
+        out_block0[6] = (out_block0[5] == 0x18) ? 0x02 : 0x04;
+        out_block0[7] = 0x00;
+    }
+    if (existing_block0) {
+        memcpy(out_block0 + 8, existing_block0 + 8, 8);
+    } else {
+        memcpy(out_block0 + 8, kDefaultMfr, 8);
+    }
+    return true;
+}
+
+bool nfc_mifare_validate_block0(const uint8_t block0[16]) {
+    if (!block0) return false;
+    uint8_t expected_bcc = (uint8_t)(block0[0] ^ block0[1] ^ block0[2] ^ block0[3]);
+    return block0[4] == expected_bcc;
+}
+
+bool nfc_ntag_build_uid_pages(const uint8_t uid7[7], uint8_t out_page0[4], uint8_t out_page1[4], uint8_t out_page2[4]) {
+    if (!uid7 || !out_page0 || !out_page1 || !out_page2) return false;
+    out_page0[0] = uid7[0];
+    out_page0[1] = uid7[1];
+    out_page0[2] = uid7[2];
+    out_page0[3] = (uint8_t)(0x88 ^ uid7[0] ^ uid7[1] ^ uid7[2]); // BCC0
+    out_page1[0] = uid7[3];
+    out_page1[1] = uid7[4];
+    out_page1[2] = uid7[5];
+    out_page1[3] = uid7[6];
+    out_page2[0] = (uint8_t)(uid7[3] ^ uid7[4] ^ uid7[5] ^ uid7[6]); // BCC1
+    out_page2[1] = 0x48; // NXP standard internal byte
+    out_page2[2] = 0x00; // Static lock bytes kept unlocked (00 00)
+    out_page2[3] = 0x00;
+    return true;
+}
+
 // ============================================================================
 // NCI Listen-Mode Parameter Validation
 // ============================================================================

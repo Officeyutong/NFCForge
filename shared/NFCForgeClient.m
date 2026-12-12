@@ -25,6 +25,20 @@
 }
 @end
 
+@implementation NFCForgeCloneOptions
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _mode = NFCForgeCloneModeAuto;
+        _antenna = NFCForgeAntennaPrimary;
+        _writeBlock0UID = YES;
+        _writeDataBlocks = YES;
+        _writeSectorTrailers = NO;
+    }
+    return self;
+}
+@end
+
 @interface NFCForgeClient () <NFReaderSessionDelegate, NFAccessoryReaderSessionDelegate, NFHCESessionDelegate, NFNdefTagSessionDelegate, NFFieldDetectSessionDelegate>
 @property (nonatomic, strong, nullable) NFReaderSession *activePrimaryReader;
 @property (nonatomic, strong, nullable) NFAccessoryReaderSession *activeMagSafeReader;
@@ -870,6 +884,348 @@ static NSData * _Nullable safeTagData(id tag, SEL sel) {
         if (completion) completion(ok, entry, err);
     } onError:^(NSError *error) {
         if (completion) completion(NO, nil, error);
+    }];
+}
+
+static NFCForgeCloneMode resolveCloneMode(NFCForgeTagEntry *src, NFCForgeCloneMode requested) {
+    if (requested != NFCForgeCloneModeAuto) return requested;
+    if (src.technology == 8 || src.technology == 16) return NFCForgeCloneModeISO15693;
+    for (NSString *k in src.memoryBlocks) {
+        if ([k hasPrefix:@"s"] && [k containsString:@"_b"]) return NFCForgeCloneModeMifareCUID;
+        if ([k hasPrefix:@"page"]) return NFCForgeCloneModeNTAGPages;
+        if ([k hasPrefix:@"block"]) return NFCForgeCloneModeISO15693;
+    }
+    if (src.tagType == 2 || [src.sakHex isEqualToString:@"08"] || [src.sakHex isEqualToString:@"18"]) {
+        return NFCForgeCloneModeMifareCUID;
+    }
+    if (src.tagType == 1 || src.tagType == 14 || src.uidHex.length == 14) {
+        return NFCForgeCloneModeNTAGPages;
+    }
+    return NFCForgeCloneModeMifareCUID;
+}
+
+- (void)cloneTagEntry:(NFCForgeTagEntry *)sourceEntry
+              options:(NFCForgeCloneOptions *)options
+             progress:(nullable void (^)(NSString *))progress
+           completion:(void (^)(BOOL, NSString *, NSError * _Nullable))completion {
+    if (!sourceEntry) {
+        if (completion) completion(NO, @"", [NSError errorWithDomain:@"NFCForgeClone" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"未指定源卡片"}]);
+        return;
+    }
+    NFCForgeCloneOptions *opts = options ?: [[NFCForgeCloneOptions alloc] init];
+    NFCForgeCloneMode mode = resolveCloneMode(sourceEntry, opts.mode);
+
+    NFCForgeReadOptions *readOpts = [[NFCForgeReadOptions alloc] init];
+    readOpts.antenna = opts.antenna;
+    readOpts.continuous = YES;
+    readOpts.readNDEF = NO;
+    readOpts.autoParseSmartCard = NO;
+    readOpts.dumpMemory = NO;
+    if (mode == NFCForgeCloneModeMifareCUID) {
+        readOpts.technologyMask = 0x01;
+        readOpts.enableExtendedPolling = YES; // Unlock MiFareStd for CUID/FUID Gen2
+    } else if (mode == NFCForgeCloneModeNTAGPages) {
+        readOpts.technologyMask = 0x01;
+    } else {
+        readOpts.technologyMask = 0x10; // ISO 15693
+    }
+
+    __weak typeof(self) weakSelf = self;
+    __block BOOL handled = NO;
+    [self startReadingWithOptions:readOpts onTag:^(NFCForgeTagEntry *targetEntry, id rawTag, id session) {
+        if (handled) return;
+        handled = YES;
+        BOOL isMagSafe = [session isKindOfClass:[NFAccessoryReaderSession class]];
+        NSError *connErr = nil;
+        BOOL connected = isMagSafe ? [(NFAccessoryReaderSession *)session connectTag:rawTag error:&connErr]
+                                   : [(NFReaderSession *)session connectTag:rawTag error:&connErr];
+        if (!connected) {
+            [weakSelf stopReading];
+            if (completion) completion(NO, @"", connErr ?: [NSError errorWithDomain:@"NFCForgeClone" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"连接目标白卡失败"}]);
+            return;
+        }
+        NSData * (^txFn)(NSData *, NSError **) = ^NSData *(NSData *d, NSError **e) {
+            return isMagSafe ? [(NFAccessoryReaderSession *)session transceive:d error:e]
+                             : [(NFReaderSession *)session transceive:d error:e];
+        };
+        void (^reconnectFn)(void) = ^{
+            if (isMagSafe) {
+                [(NFAccessoryReaderSession *)session disconnectTag:nil];
+                [(NFAccessoryReaderSession *)session connectTag:rawTag error:nil];
+            } else {
+                [(NFReaderSession *)session disconnectTagWithError:nil];
+                [(NFReaderSession *)session connectTag:rawTag error:nil];
+            }
+        };
+
+        if (progress) {
+            progress([NSString stringWithFormat:@"已连接目标白卡：UID=%@ SAK=%@ Type=%u",
+                      targetEntry.uidHex.length ? targetEntry.uidHex : @"-",
+                      targetEntry.sakHex ?: @"-", targetEntry.tagType]);
+        }
+
+        // ---- MODE 1: MIFARE Classic -> CUID / Gen2 / FUID ----
+        if (mode == NFCForgeCloneModeMifareCUID) {
+            NSData *targetUID = [NFCForgeClient dataFromHexString:targetEntry.uidHex];
+            if (targetUID.length < 4) {
+                reconnectFn();
+                [weakSelf stopReading];
+                if (completion) completion(NO, @"", [NSError errorWithDomain:@"NFCForgeClone" code:-3 userInfo:@{NSLocalizedDescriptionKey: @"目标卡不是有效的 MIFARE Classic / CUID 白卡"}]);
+                return;
+            }
+            const uint8_t *tUid4 = (const uint8_t *)targetUID.bytes + (targetUID.length - 4);
+
+            // Build target blank auth key list (custom keys + factory FFFFFFFFFFFF + built-in defaults)
+            NSMutableArray<NSData *> *blankKeys = [NSMutableArray array];
+            if (opts.targetBlankKeys) [blankKeys addObjectsFromArray:opts.targetBlankKeys];
+            for (size_t i = 0; i < nfc_mifare_default_key_count(); i++) {
+                [blankKeys addObject:[NSData dataWithBytes:nfc_mifare_default_key_at(i) length:6]];
+            }
+
+            BOOL (^authSector)(int, int) = ^BOOL(int sec, int firstBlk) {
+                for (int kt = 0; kt < 2; kt++) {
+                    uint8_t cmdByte = (kt == 0) ? 0x60 : 0x61;
+                    for (NSData *key in blankKeys) {
+                        if (key.length != 6) continue;
+                        uint8_t fr[12];
+                        fr[0] = cmdByte;
+                        fr[1] = (uint8_t)firstBlk;
+                        memcpy(fr + 2, tUid4, 4);
+                        memcpy(fr + 6, key.bytes, 6);
+                        NSError *ae = nil;
+                        NSData *ar = txFn([NSData dataWithBytes:fr length:12], &ae);
+                        if (ar && !ae) return YES;
+                        reconnectFn();
+                    }
+                }
+                return NO;
+            };
+
+            BOOL (^writeBlock16)(uint8_t, const uint8_t *) = ^BOOL(uint8_t blkNo, const uint8_t *d16) {
+                uint8_t fr[18];
+                fr[0] = 0xA0; // MIFARE Classic WRITE
+                fr[1] = blkNo;
+                memcpy(fr + 2, d16, 16);
+                NSError *we = nil;
+                NSData *wr = txFn([NSData dataWithBytes:fr length:18], &we);
+                return (wr != nil && !we);
+            };
+
+            int dataWritten = 0, dataFailed = 0, trailersWritten = 0, trailersSkipped = 0;
+
+            // Step A: Write data blocks (and optional validated trailers) for Sectors 1..N and Sector 0 blocks 1..2 BEFORE Block 0
+            if (opts.writeDataBlocks && sourceEntry.memoryBlocks.count > 0) {
+                int sectors = ([sourceEntry.sakHex isEqualToString:@"18"]) ? 40 : 16;
+                for (int sec = sectors - 1; sec >= 0; sec--) {
+                    int firstBlk = (sec < 32) ? (sec * 4) : (128 + (sec - 32) * 16);
+                    int count = (sec < 32) ? 4 : 16;
+                    BOOL hasAny = NO;
+                    for (int b = 0; b < count; b++) {
+                        int absBlk = firstBlk + b;
+                        if (absBlk == 0) continue;
+                        if (sourceEntry.memoryBlocks[[NSString stringWithFormat:@"s%02d_b%03d", sec, absBlk]]) { hasAny = YES; break; }
+                    }
+                    if (!hasAny) continue;
+                    if (!authSector(sec, firstBlk)) {
+                        if (progress) progress([NSString stringWithFormat:@"扇区 %02d：目标白卡认证失败，已跳过", sec]);
+                        dataFailed++;
+                        continue;
+                    }
+                    for (int b = 0; b < count; b++) {
+                        int absBlk = firstBlk + b;
+                        if (absBlk == 0) continue; // Block 0 is written last!
+                        NSString *hex = sourceEntry.memoryBlocks[[NSString stringWithFormat:@"s%02d_b%03d", sec, absBlk]];
+                        if (!hex.length) continue;
+                        NSData *bd = [NFCForgeClient dataFromHexString:hex];
+                        if (bd.length != 16) continue;
+                        BOOL isTrailer = (b == count - 1);
+                        if (isTrailer) {
+                            if (!opts.writeSectorTrailers) { trailersSkipped++; continue; }
+                            if (!nfc_mifare_validate_access_bits((const uint8_t *)bd.bytes, NULL, NULL, NULL)) {
+                                if (progress) progress([NSString stringWithFormat:@"扇区 %02d 控制块 Access Bits 非法，为防锁死已拒绝写入！", sec]);
+                                trailersSkipped++;
+                                continue;
+                            }
+                            if (writeBlock16((uint8_t)absBlk, (const uint8_t *)bd.bytes)) trailersWritten++;
+                            else dataFailed++;
+                        } else {
+                            if (writeBlock16((uint8_t)absBlk, (const uint8_t *)bd.bytes)) dataWritten++;
+                            else dataFailed++;
+                        }
+                    }
+                    if (progress) progress([NSString stringWithFormat:@"扇区 %02d 数据写入完成", sec]);
+                }
+            }
+
+            // Step B: Write verified Block 0 LAST (safe for both CUID and one-time FUID!)
+            BOOL b0OK = NO;
+            NSString *b0Msg = @"未启用 Block 0 改卡号";
+            if (opts.writeBlock0UID) {
+                NSData *srcUID = [NFCForgeClient dataFromHexString:sourceEntry.uidHex];
+                NSData *srcB0  = sourceEntry.memoryBlocks[@"s00_b000"] ? [NFCForgeClient dataFromHexString:sourceEntry.memoryBlocks[@"s00_b000"]] : nil;
+                uint8_t uid4[4] = {0};
+                if (srcUID.length >= 4) {
+                    memcpy(uid4, srcUID.bytes, 4);
+                } else if (srcB0.length == 16) {
+                    memcpy(uid4, srcB0.bytes, 4);
+                } else {
+                    if (isMagSafe) [(NFAccessoryReaderSession *)session disconnectTag:nil];
+                    else [(NFReaderSession *)session disconnectTagWithError:nil];
+                    [weakSelf stopReading];
+                    if (completion) completion(NO, @"", [NSError errorWithDomain:@"NFCForgeClone" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"源卡片缺少有效的 4 字节 UID，无法构造 Block 0"}]);
+                    return;
+                }
+                uint8_t sak = 0x08;
+                NSData *sakD = sourceEntry.sakHex.length ? [NFCForgeClient dataFromHexString:sourceEntry.sakHex] : nil;
+                if (sakD.length >= 1) sak = ((const uint8_t *)sakD.bytes)[0];
+                else if (srcB0.length == 16) sak = ((const uint8_t *)srcB0.bytes)[5];
+
+                uint8_t atqa[2] = {0x04, 0x00};
+                NSData *atqaD = sourceEntry.atqaHex.length ? [NFCForgeClient dataFromHexString:sourceEntry.atqaHex] : nil;
+                if (atqaD.length >= 2) memcpy(atqa, atqaD.bytes, 2);
+                else if (srcB0.length == 16) memcpy(atqa, (const uint8_t *)srcB0.bytes + 6, 2);
+
+                uint8_t block0[16] = {0};
+                nfc_mifare_build_block0(uid4, sak, atqa, (srcB0.length == 16) ? (const uint8_t *)srcB0.bytes : NULL, block0);
+                NSString *b0Hex = [NFCForgeClient hexStringFromData:[NSData dataWithBytes:block0 length:16] spaced:YES];
+                if (progress) progress([NSString stringWithFormat:@"正在写入 Block 0（已自动校验 BCC0）：%@", b0Hex]);
+
+                if (authSector(0, 0)) {
+                    b0OK = writeBlock16(0, block0);
+                    if (b0OK) {
+                        uint8_t rd0[2] = { 0x30, 0x00 };
+                        NSData *rb = txFn([NSData dataWithBytes:rd0 length:2], nil);
+                        if (rb.length >= 16 && memcmp(rb.bytes, block0, 8) == 0) {
+                            b0Msg = [NSString stringWithFormat:@"Block 0 写入并回读校验通过 (UID=%02X %02X %02X %02X, BCC=%02X)",
+                                     block0[0], block0[1], block0[2], block0[3], block0[4]];
+                        } else {
+                            b0Msg = @"Block 0 写入指令已返回，请重新读卡确认新卡号是否生效";
+                        }
+                    } else {
+                        b0Msg = @"Block 0 写入被拒绝（目标卡可能不是 CUID/FUID Gen2 可改卡号白卡，而是普通卡或 Gen1A 后门卡）";
+                    }
+                } else {
+                    b0Msg = @"扇区 0 认证失败（目标卡密钥非默认 FFFFFFFFFFFF）";
+                }
+                if (progress) progress(b0Msg);
+            }
+
+            if (isMagSafe) [(NFAccessoryReaderSession *)session disconnectTag:nil];
+            else [(NFReaderSession *)session disconnectTagWithError:nil];
+            [weakSelf stopReading];
+
+            BOOL overallOK = opts.writeBlock0UID ? (b0OK || dataWritten > 0) : (dataWritten > 0 || trailersWritten > 0);
+            NSString *sum = [NSString stringWithFormat:
+                             @"模式：MIFARE Classic -> CUID / FUID (Gen2)\n"
+                             @"Block 0 (UID)：%@\n"
+                             @"数据块写入：%d 成功 / %d 失败\n"
+                             @"扇区密钥控制块：%d 写入 / %d 跳过\n"
+                             @"提示：请拿开白卡再重新「开始读卡」验证复制结果。",
+                             b0Msg, dataWritten, dataFailed, trailersWritten, trailersSkipped];
+            if (completion) {
+                completion(overallOK, sum, overallOK ? nil : [NSError errorWithDomain:@"NFCForgeClone" code:-5 userInfo:@{NSLocalizedDescriptionKey: b0Msg}]);
+            }
+            return;
+        }
+
+        // ---- MODE 2: NTAG / Ultralight Page Cloner ----
+        if (mode == NFCForgeCloneModeNTAGPages) {
+            int pagesOK = 0, pagesFail = 0;
+            BOOL uidPagesOK = NO;
+            NSString *uidMsg = @"未启用 UID 页写入（标准 NTAG 卡号出厂只读）";
+
+            if (opts.writeDataBlocks) {
+                // Collect sorted pageXX keys (page >= 4)
+                NSMutableArray<NSNumber *> *pageNums = [NSMutableArray array];
+                for (NSString *k in sourceEntry.memoryBlocks) {
+                    if ([k hasPrefix:@"page"]) {
+                        int pno = [[k substringFromIndex:4] intValue];
+                        if (pno >= 4) [pageNums addObject:@(pno)];
+                    }
+                }
+                [pageNums sortUsingSelector:@selector(compare:)];
+                for (NSNumber *num in pageNums) {
+                    int pno = num.intValue;
+                    NSString *key = [NSString stringWithFormat:@"page%02d", pno];
+                    NSData *pd = [NFCForgeClient dataFromHexString:sourceEntry.memoryBlocks[key] ?: @""];
+                    if (pd.length != 4) continue;
+                    uint8_t cmd[6] = { 0xA2, (uint8_t)pno, 0, 0, 0, 0 };
+                    memcpy(cmd + 2, pd.bytes, 4);
+                    NSError *we = nil;
+                    NSData *wr = txFn([NSData dataWithBytes:cmd length:6], &we);
+                    if (wr && !we) {
+                        pagesOK++;
+                    } else {
+                        pagesFail++;
+                        if (pno >= 36) break; // Reached target card config/capacity boundary
+                    }
+                }
+                if (progress) progress([NSString stringWithFormat:@"NTAG 用户页写入完成：%d 页成功，%d 页跳过/到达容量上限", pagesOK, pagesFail]);
+            }
+
+            if (opts.writeBlock0UID) {
+                NSData *srcUID = [NFCForgeClient dataFromHexString:sourceEntry.uidHex];
+                if (srcUID.length >= 7) {
+                    uint8_t p0[4], p1[4], p2[4];
+                    nfc_ntag_build_uid_pages((const uint8_t *)srcUID.bytes, p0, p1, p2);
+                    uint8_t c0[6] = {0xA2, 0x00, p0[0], p0[1], p0[2], p0[3]};
+                    uint8_t c1[6] = {0xA2, 0x01, p1[0], p1[1], p1[2], p1[3]};
+                    uint8_t c2[6] = {0xA2, 0x02, p2[0], p2[1], p2[2], p2[3]};
+                    NSError *e0 = nil, *e1 = nil, *e2 = nil;
+                    BOOL r0 = (txFn([NSData dataWithBytes:c0 length:6], &e0) != nil && !e0);
+                    BOOL r1 = r0 && (txFn([NSData dataWithBytes:c1 length:6], &e1) != nil && !e1);
+                    BOOL r2 = r1 && (txFn([NSData dataWithBytes:c2 length:6], &e2) != nil && !e2);
+                    uidPagesOK = r2;
+                    uidMsg = r2 ? @"魔术 NTAG UID 页 (Page 0~2, BCC0/BCC1) 写入成功"
+                                : @"Page 0~2 写入被拒绝（标准 NTAG/Ultralight 芯片 UID 只读，需专用可改号魔术 NTAG 卡）";
+                } else {
+                    uidMsg = @"源卡片不是 7 字节 UID，跳过 Page 0~2";
+                }
+                if (progress) progress(uidMsg);
+            }
+
+            if (isMagSafe) [(NFAccessoryReaderSession *)session disconnectTag:nil];
+            else [(NFReaderSession *)session disconnectTagWithError:nil];
+            [weakSelf stopReading];
+
+            BOOL ok = (pagesOK > 0 || uidPagesOK);
+            NSString *sum = [NSString stringWithFormat:
+                             @"模式：NTAG / Ultralight 页面克隆\n"
+                             @"用户页写入 (Page 4+)：%d 成功 / %d 跳过\n"
+                             @"UID 页 (Page 0~2)：%@",
+                             pagesOK, pagesFail, uidMsg];
+            if (completion) completion(ok, sum, ok ? nil : [NSError errorWithDomain:@"NFCForgeClone" code:-6 userInfo:@{NSLocalizedDescriptionKey: @"未写入任何 NTAG 页面（请先勾选“读取存储页”扫描源卡）"}]);
+            return;
+        }
+
+        // ---- MODE 3: ISO 15693 Block Cloner ----
+        int blkOK = 0, blkFail = 0;
+        NSMutableArray<NSNumber *> *blkNums = [NSMutableArray array];
+        for (NSString *k in sourceEntry.memoryBlocks) {
+            if ([k hasPrefix:@"block"]) [blkNums addObject:@([[k substringFromIndex:5] intValue])];
+        }
+        [blkNums sortUsingSelector:@selector(compare:)];
+        for (NSNumber *num in blkNums) {
+            int bno = num.intValue;
+            NSData *bd = [NFCForgeClient dataFromHexString:sourceEntry.memoryBlocks[[NSString stringWithFormat:@"block%02d", bno]] ?: @""];
+            if (bd.length != 4) continue;
+            uint8_t cmd[7] = { 0x02, 0x21, (uint8_t)bno, 0, 0, 0, 0 };
+            memcpy(cmd + 3, bd.bytes, 4);
+            NSError *we = nil;
+            NSData *wr = txFn([NSData dataWithBytes:cmd length:7], &we);
+            if (wr.length >= 1 && !we && ((const uint8_t *)wr.bytes)[0] == 0x00) blkOK++;
+            else blkFail++;
+        }
+        if (isMagSafe) [(NFAccessoryReaderSession *)session disconnectTag:nil];
+        else [(NFReaderSession *)session disconnectTagWithError:nil];
+        [weakSelf stopReading];
+
+        NSString *sum = [NSString stringWithFormat:@"模式：ISO 15693 数据块克隆\n写入成功：%d 块 / 失败：%d 块", blkOK, blkFail];
+        if (completion) completion(blkOK > 0, sum, blkOK > 0 ? nil : [NSError errorWithDomain:@"NFCForgeClone" code:-7 userInfo:@{NSLocalizedDescriptionKey: @"ISO 15693 写入失败或源卡无块转储"}]);
+    } onError:^(NSError *error) {
+        if (handled) return;
+        handled = YES;
+        if (completion) completion(NO, @"", error);
     }];
 }
 
