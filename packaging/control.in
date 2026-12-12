@@ -1,0 +1,9 @@
+Package: com.nfcforge.suite
+Name: NFCForge Suite
+Version: @VERSION@
+Architecture: iphoneos-arm
+Description: Dual-antenna NFC reader/writer, ICAO 9303 ePassport BAC reader, China ID Type 3B DN reader, EMV/Transit/Suica parser, HCE/NDEF/NCI-Listen emulator, MIFARE Classic & RF Lab suite with nfcd extension.
+Maintainer: officeyutong
+Author: officeyutong
+Section: Utilities
+Depends: mobilesubstrate (>= 0.9.5000)

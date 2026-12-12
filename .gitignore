@@ -1,0 +1,23 @@
+# Build outputs and downloaded dependencies
+.theos/
+.deps/
+packages/
+dist/
+__pycache__/
+*.pyc
+*.deb
+*.log
+# Generated version metadata (synced from VERSION + BUILD_NUMBER via scripts/sync_version.py)
+/control
+/app/Resources/Info.plist
+# Local scratch / device dumps
+*.ips
+*.ipsw
+*.dmg
+*.pcap
+*.pcapng
+.env
+.env.*
+.DS_Store
+/compile_commands.json
+/.cache

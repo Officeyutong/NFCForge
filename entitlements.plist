@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>platform-application</key>
+    <true/>
+    <key>com.apple.private.security.no-sandbox</key>
+    <true/>
+    <key>com.apple.private.security.no-container</key>
+    <true/>
+
+    <!-- Primary nfcd XPC & internal access (verified in libnfshared.dylib iOS 17.2.1 21C66) -->
+    <key>com.apple.nfcd.hwmanager</key>
+    <true/>
+    <key>com.apple.nfcd.session.reader.internal</key>
+    <true/>
+    <key>com.apple.nfcd.hce</key>
+    <true/>
+    <key>com.apple.nfcd.session.fieldOperations</key>
+    <true/>
+    <key>com.apple.nfcd.session.se</key>
+    <true/>
+    <key>com.apple.nfcd.session.selogging</key>
+    <true/>
+    <key>com.apple.nfcd.session.lpemConfig</key>
+    <true/>
+    <key>com.apple.nfcd.radio.powertoggle</key>
+    <true/>
+    <key>com.apple.nfcd.assertion.tagreading</key>
+    <true/>
+    <key>com.apple.nfcd.assertion.dontreset</key>
+    <true/>
+    <key>com.apple.nfcd.assertion.handover</key>
+    <true/>
+    <key>com.apple.internal.nfc.allow.backgrounded.session</key>
+    <true/>
+    <key>com.apple.internal.nfc.ignore.appstate</key>
+    <true/>
+    <key>com.apple.internal.nfc.use.unfiltered.applets</key>
+    <true/>
+
+    <!-- MagSafe secondary NFC controller (verified in _NFACHardwareManager::listener:shouldAcceptNewConnection:) -->
+    <key>com.apple.nfcacd.hwmanager</key>
+    <true/>
+
+    <!-- NFCForgeNFCD custom XPC extension guard -->
+    <key>com.nfcforge.nfcd.extension</key>
+    <true/>
+</dict>
+</plist>

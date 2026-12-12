@@ -1,0 +1,119 @@
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "NFCForgePassportCore.h"
+
+static void hex_to_bytes(const char *hex, uint8_t *out, size_t expected) {
+    size_t n = strlen(hex);
+    assert(n == expected * 2);
+    for (size_t i = 0; i < expected; i++) {
+        unsigned int v = 0;
+        assert(sscanf(hex + i * 2, "%2x", &v) == 1);
+        out[i] = (uint8_t)v;
+    }
+}
+
+static void assert_hex_eq(const char *label, const uint8_t *got, size_t len, const char *expHex) {
+    uint8_t exp[256];
+    hex_to_bytes(expHex, exp, len);
+    if (memcmp(got, exp, len) != 0) {
+        fprintf(stderr, "FAIL %s\n", label);
+        assert(0);
+    }
+}
+
+int main(void) {
+    // 1. Official ICAO Doc 9303 Part 11 Appendix D worked example
+    uint8_t kEnc[16], kMac[16];
+    assert(nfc_bac_derive_document_keys("L898902C", "690806", "940623", kEnc, kMac));
+    assert_hex_eq("K_enc", kEnc, 16, "AB94FDECF2674FDFB9B391F85D7F76F2");
+    assert_hex_eq("K_mac", kMac, 16, "7962D9ECE03D1ACD4C76089DCE131543");
+
+    uint8_t rndIC[8], rndIFD[8], kIFD[16];
+    hex_to_bytes("4608F91988702212", rndIC, 8);
+    hex_to_bytes("781723860C06C226", rndIFD, 8);
+    hex_to_bytes("0B795240CB7049B01C19B33E32804F0B", kIFD, 16);
+
+    uint8_t mutApdu[46];
+    assert(nfc_bac_build_mutual_auth(kEnc, kMac, rndIC, rndIFD, kIFD, mutApdu) == 46);
+    assert_hex_eq("E_IFD", mutApdu + 5, 32,
+                  "72C29C2371CC9BDB65B779B8E8D37B29ECC154AA56A8799FAE2F498F76ED92F2");
+    assert_hex_eq("M_IFD", mutApdu + 37, 8, "5F1448EEA8AD90A7");
+
+    uint8_t resp40[40];
+    hex_to_bytes(
+        "46B9342A41396CD7386BF5803104D7CEDC122B9132139BAF2EEDC94EE178534F"
+        "2F2D235D074D7449",
+        resp40, 40);
+    nfc_bac_session_t sess;
+    memset(&sess, 0, sizeof(sess));
+    assert(nfc_bac_complete_mutual_auth(kEnc, kMac, rndIC, rndIFD, kIFD, resp40, &sess));
+    assert_hex_eq("KS_enc", sess.ksEnc, 16, "979EC13B1CBFE9DCD01AB0FED307EAE5");
+    assert_hex_eq("KS_mac", sess.ksMac, 16, "F1CB1F1FB5ADF208806B89DC579DC1F8");
+    assert_hex_eq("SSC", sess.ssc, 8, "887022120C06C226");
+
+    // SM wrap SELECT EF.COM (011E)
+    uint8_t fidCom[2] = {0x01, 0x1E};
+    uint8_t wrapped[128];
+    int wLen = nfc_bac_wrap_apdu(&sess, 0x00, 0xA4, 0x02, 0x0C, fidCom, 2, false, 0, wrapped, sizeof(wrapped));
+    assert(wLen == 27);
+    assert_hex_eq("SM SELECT EF.COM", wrapped, 27,
+                  "0CA4020C158709016375432908C044F68E08BF8B92D635FF24F800");
+
+    uint8_t smSelResp[14];
+    hex_to_bytes("990290008E08FA855A5D4C50A8ED", smSelResp, 14);
+    uint8_t plain[64];
+    uint16_t innerSW = 0;
+    assert(nfc_bac_unwrap_response(&sess, smSelResp, 14, plain, sizeof(plain), &innerSW) == 0);
+    assert(innerSW == 0x9000);
+
+    // SM wrap READ BINARY 4 bytes
+    wLen = nfc_bac_wrap_apdu(&sess, 0x00, 0xB0, 0x00, 0x00, NULL, 0, true, 0x04, wrapped, sizeof(wrapped));
+    assert(wLen == 19);
+    assert_hex_eq("SM READ BINARY 4B", wrapped, 19,
+                  "0CB000000D9701048E08ED6705417E96BA5500");
+
+    uint8_t smRdResp[25];
+    hex_to_bytes("8709019FF0EC34F9922651990290008E08AD55CC17140B2DED", smRdResp, 25);
+    int pLen = nfc_bac_unwrap_response(&sess, smRdResp, 25, plain, sizeof(plain), &innerSW);
+    assert(pLen == 4 && innerSW == 0x9000);
+    assert_hex_eq("EF.COM HDR", plain, 4, "60145F01");
+
+    // 2. MRZ input parser (newline, space-separated, and concatenated 88-char TD3)
+    char doc[32], dob[16], exp[16];
+    assert(nfc_icao_parse_mrz_input(
+        "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<\nL898902C36UTO7408122F1204159ZE184226B<<<<<10",
+        doc, sizeof(doc), dob, sizeof(dob), exp, sizeof(exp)));
+    assert(strcmp(doc, "L898902C3") == 0 && strcmp(dob, "740812") == 0 && strcmp(exp, "120415") == 0);
+
+    assert(nfc_icao_parse_mrz_input(
+        "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<< L898902C36UTO7408122F1204159ZE184226B<<<<<10",
+        doc, sizeof(doc), dob, sizeof(dob), exp, sizeof(exp)));
+    assert(strcmp(doc, "L898902C3") == 0 && strcmp(dob, "740812") == 0 && strcmp(exp, "120415") == 0);
+
+    assert(nfc_icao_parse_mrz_input(
+        "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<L898902C36UTO7408122F1204159ZE184226B<<<<<10",
+        doc, sizeof(doc), dob, sizeof(dob), exp, sizeof(exp)));
+    assert(strcmp(doc, "L898902C3") == 0 && strcmp(dob, "740812") == 0 && strcmp(exp, "120415") == 0);
+
+    // 3. DG1 parser
+    uint8_t dg1Buf[128] = {0x61, 0x5B, 0x5F, 0x1F, 0x58};
+    const char *mrz88 = "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<L898902C36UTO7408122F1204159ZE184226B<<<<<10";
+    memcpy(dg1Buf + 5, mrz88, 88);
+    nfc_icao_dg1_t dg1;
+    assert(nfc_icao_parse_dg1(dg1Buf, 93, &dg1));
+    assert(strcmp(dg1.surname, "ERIKSSON") == 0);
+    assert(strcmp(dg1.givenNames, "ANNA MARIA") == 0);
+    assert(strcmp(dg1.docNumber, "L898902C3") == 0);
+    assert(strcmp(dg1.birthDate, "1974-08-12") == 0);
+    assert(strcmp(dg1.expiryDate, "2012-04-15") == 0);
+
+    // 4. NTAG GET_VERSION decoder
+    uint8_t ntag215[8] = {0x00, 0x04, 0x04, 0x02, 0x01, 0x00, 0x11, 0x03};
+    char ntagDesc[128];
+    nfc_ntag_describe_version(ntag215, ntagDesc, sizeof(ntagDesc));
+    assert(strstr(ntagDesc, "NTAG215") != NULL);
+
+    printf("ALL NFCForgePassportCore unit tests PASSED (ICAO 9303 Appendix D + MRZ + DG1 + NTAG)\n");
+    return 0;
+}
