@@ -2,6 +2,7 @@
 #import "NFCForgeUI.h"
 #import "NFCForgeClient.h"
 #import "NFCForgeCore.h"
+#import "NFCForgeVault.h"
 
 @interface WriteConsoleViewController ()
 @property (nonatomic, strong) UISegmentedControl *ndefTypeSeg;
@@ -11,6 +12,9 @@
 @property (nonatomic, strong) UISegmentedControl *apduAntennaSeg;
 @property (nonatomic, strong) UISwitch *apduFrameRFSwitch;
 @property (nonatomic, strong) UITextView *apduInputView;
+@property (nonatomic, strong) UITextField *ntagPwdField;
+@property (nonatomic, strong) UITextField *ntagCurPwdField;
+@property (nonatomic, strong) UITextField *ntagPackField;
 @property (nonatomic, strong) UITextView *outputView;
 @end
 
@@ -107,6 +111,8 @@
         [chipScroll.heightAnchor constraintEqualToConstant:34],
     ]];
 
+    [presets addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"📜 脚本库" color:[NFCForgeTheme accentPurple] target:self action:@selector(pickAPDUScript)]];
+    [presets addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"保存脚本" color:[NFCForgeTheme accentEmerald] target:self action:@selector(saveCurrentScript)]];
     [presets addArrangedSubview:[self makePresetChip:@"PPSE 支付目录" cmd:@"00A404000E325041592E5359532E444446303100"]];
     [presets addArrangedSubview:[self makePresetChip:@"NDEF 应用" cmd:@"00A4040007D276000085010100"]];
     [presets addArrangedSubview:[self makePresetChip:@"NTAG 版本" cmd:@"60"]];
@@ -123,24 +129,60 @@
     self.apduInputView.text = @"00A4040007D276000085010100";
     self.apduInputView.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
     self.apduInputView.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.apduInputView.inputAccessoryView = [NFCForgeTheme makeKeyboardDoneToolbarWithTarget:nil action:@selector(resignFirstResponder)];
     [self.apduInputView.heightAnchor constraintEqualToConstant:78].active = YES;
 
-    UIButton *txBtn = [NFCForgeTheme makePrimaryButtonWithTitle:@"贴卡收发无过滤指令（每行一条）"
+    UIStackView *apduBtns = [[UIStackView alloc] init];
+    apduBtns.axis = UILayoutConstraintAxisHorizontal;
+    apduBtns.spacing = 10;
+    apduBtns.distribution = UIStackViewDistributionFillEqually;
+
+    UIButton *txBtn = [NFCForgeTheme makePrimaryButtonWithTitle:@"收发指令"
                                                        iconName:@"paperplane.fill"
                                                           color:[NFCForgeTheme accentBlue]
                                                          target:self
                                                          action:@selector(runTransceive)];
+    UIButton *aidBtn = [NFCForgeTheme makePrimaryButtonWithTitle:@"AID 枚举扫描"
+                                                        iconName:@"magnifyingglass.circle.fill"
+                                                           color:[NFCForgeTheme accentPurple]
+                                                          target:self
+                                                          action:@selector(runAIDEnumeration)];
+    [apduBtns addArrangedSubview:txBtn];
+    [apduBtns addArrangedSubview:aidBtn];
 
     [apduStack addArrangedSubview:self.apduAntennaSeg];
     [apduStack addArrangedSubview:rfRow];
     [apduStack addArrangedSubview:chipScroll];
     [apduStack addArrangedSubview:self.apduInputView];
-    [apduStack addArrangedSubview:txBtn];
+    [apduStack addArrangedSubview:apduBtns];
 
-    [root addArrangedSubview:[NFCForgeTheme makeSectionCardWithTitle:@"无过滤 APDU / 原始帧终端"
+    [root addArrangedSubview:[NFCForgeTheme makeSectionCardWithTitle:@"无过滤 APDU 终端与 AID 全量枚举"
                                                            iconName:@"bolt.horizontal.circle.fill"
                                                                tint:[NFCForgeTheme accentBlue]
                                                         contentView:apduStack]];
+
+    // Card 2.5: NTAG21x Password Tool (PWD_AUTH / Set / Clear)
+    UIStackView *pwdStack = [[UIStackView alloc] init];
+    pwdStack.axis = UILayoutConstraintAxisVertical;
+    pwdStack.spacing = 9;
+    self.ntagPwdField = [NFCForgeTheme makeStyledTextField:@"目标 4 字节密码（8 位 Hex，如 12345678）" monospace:YES];
+    self.ntagCurPwdField = [NFCForgeTheme makeStyledTextField:@"当前密码（若卡片已设密则填写，否则留空）" monospace:YES];
+    self.ntagPackField = [NFCForgeTheme makeStyledTextField:@"2 字节 PACK（可选，默认 0000，如 AB12）" monospace:YES];
+    UIStackView *pwdBtns = [[UIStackView alloc] init];
+    pwdBtns.axis = UILayoutConstraintAxisHorizontal;
+    pwdBtns.distribution = UIStackViewDistributionFillEqually;
+    pwdBtns.spacing = 8;
+    [pwdBtns addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"验证密码" color:[NFCForgeTheme accentBlue] target:self action:@selector(runNTAGAuth)]];
+    [pwdBtns addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"设置加密" color:[NFCForgeTheme accentAmber] target:self action:@selector(runNTAGSetPwd)]];
+    [pwdBtns addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"清除密码" color:[NFCForgeTheme accentCoral] target:self action:@selector(runNTAGClearPwd)]];
+    [pwdStack addArrangedSubview:self.ntagPwdField];
+    [pwdStack addArrangedSubview:self.ntagCurPwdField];
+    [pwdStack addArrangedSubview:self.ntagPackField];
+    [pwdStack addArrangedSubview:pwdBtns];
+    [root addArrangedSubview:[NFCForgeTheme makeSectionCardWithTitle:@"NTAG213 / 215 / 216 密码工具"
+                                                           iconName:@"lock.shield.fill"
+                                                               tint:[NFCForgeTheme accentAmber]
+                                                        contentView:pwdStack]];
 
     // Card 3: Output Console
     UIStackView *outStack = [[UIStackView alloc] init];
@@ -175,6 +217,107 @@
         self.apduInputView.text = sender.accessibilityHint;
     }
 }
+
+- (void)pickAPDUScript {
+    [self.view endEditing:YES];
+    NSArray<NSDictionary<NSString *, NSString *> *> *scripts = [[NFCForgeVault sharedVault] allAPDUScripts];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"APDU 常用脚本库"
+                                                                message:@"选择一个脚本自动填入终端"
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSDictionary *item in scripts) {
+        NSString *nm = item[@"name"] ?: @"未命名";
+        NSString *cmds = item[@"commands"] ?: @"";
+        [ac addAction:[UIAlertAction actionWithTitle:nm style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            self.apduInputView.text = cmds;
+            [NFCForgeTheme hapticLight];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)saveCurrentScript {
+    [self.view endEditing:YES];
+    NSString *cmds = [self.apduInputView.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!cmds.length) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"保存为常用 APDU 脚本"
+                                                                message:@"输入脚本名称："
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"例如：公司校园卡查余额"; }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *nm = ac.textFields.firstObject.text;
+        if (nm.length > 0) {
+            [[NFCForgeVault sharedVault] saveAPDUScriptWithName:nm commands:cmds error:nil];
+            self.outputView.text = [NSString stringWithFormat:@"[已保存脚本] %@\n", nm];
+            [NFCForgeTheme hapticSuccess];
+        }
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)runAIDEnumeration {
+    [self.view endEditing:YES];
+    NFCForgeAntenna ant = (self.apduAntennaSeg.selectedSegmentIndex == 1) ? NFCForgeAntennaMagSafe : NFCForgeAntennaPrimary;
+    [NFCForgeTheme hapticMedium];
+    self.outputView.text = @"[AID 枚举扫描] 请贴靠任意 ISO 7816-4 智能卡（将依次探测 35+ 常见支付/交通/证件/FIDO/GP AID）…\n";
+    __weak typeof(self) weakSelf = self;
+    [[NFCForgeClient sharedClient] enumerateAIDsWithAntenna:ant progress:^(NSString *step) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            weakSelf.outputView.text = [weakSelf.outputView.text stringByAppendingFormat:@"• %@\n", step];
+        });
+    } completion:^(NFCForgeTagEntry *tag, NSArray<NSDictionary<NSString *, NSString *> *> *hits, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (err) {
+                [NFCForgeTheme hapticError];
+                weakSelf.outputView.text = [weakSelf.outputView.text stringByAppendingFormat:@"\n[失败] %@\n", err.localizedDescription];
+            } else {
+                [NFCForgeTheme hapticSuccess];
+                weakSelf.outputView.text = [weakSelf.outputView.text stringByAppendingFormat:@"\n=== 扫描完成：UID=%@，共命中 %lu 个应用 ===\n",
+                                            tag.uidHex ?: @"-", (unsigned long)hits.count];
+            }
+        });
+    }];
+}
+
+- (void)runNTAGPwdActionAuthOnly:(BOOL)authOnly isClear:(BOOL)isClear {
+    [self.view endEditing:YES];
+    NSData *pwd = [NFCForgeClient dataFromHexString:self.ntagPwdField.text ?: @""];
+    NSData *cur = [NFCForgeClient dataFromHexString:self.ntagCurPwdField.text ?: @""];
+    NSData *pack = [NFCForgeClient dataFromHexString:self.ntagPackField.text ?: @""];
+    if (!isClear && pwd.length != 4) {
+        [NFCForgeTheme hapticError];
+        self.outputView.text = @"[错误] 请在目标密码框输入 4 字节（8 位十六进制，例如 12345678）。";
+        return;
+    }
+    NFCForgeAntenna ant = (self.apduAntennaSeg.selectedSegmentIndex == 1) ? NFCForgeAntennaMagSafe : NFCForgeAntennaPrimary;
+    [NFCForgeTheme hapticMedium];
+    self.outputView.text = authOnly ? @"[NTAG 密码验证] 请贴靠 NTAG213/215/216 标签…"
+                                    : (isClear ? @"[清除 NTAG 密码保护] 请贴靠目标标签…" : @"[设置 NTAG 密码保护] 请贴靠目标标签…");
+    __weak typeof(self) weakSelf = self;
+    [[NFCForgeClient sharedClient] ntagPasswordWithPassword:pwd
+                                                       pack:(pack.length == 2 ? pack : nil)
+                                                  auth0Page:0x04
+                                            currentPassword:(cur.length == 4 ? cur : nil)
+                                                 isAuthOnly:authOnly
+                                                    isClear:isClear
+                                                    antenna:ant
+                                                 completion:^(BOOL ok, NSString *summary, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ok) {
+                [NFCForgeTheme hapticSuccess];
+                weakSelf.outputView.text = summary;
+            } else {
+                [NFCForgeTheme hapticError];
+                weakSelf.outputView.text = [NSString stringWithFormat:@"[失败] %@", err.localizedDescription ?: summary];
+            }
+        });
+    }];
+}
+
+- (void)runNTAGAuth     { [self runNTAGPwdActionAuthOnly:YES isClear:NO]; }
+- (void)runNTAGSetPwd   { [self runNTAGPwdActionAuthOnly:NO isClear:NO]; }
+- (void)runNTAGClearPwd { [self runNTAGPwdActionAuthOnly:NO isClear:YES]; }
 
 - (void)copyOutput {
     [UIPasteboard generalPasteboard].string = self.outputView.text ?: @"";

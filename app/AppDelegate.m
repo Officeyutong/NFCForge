@@ -73,4 +73,45 @@
     return YES;
 }
 
+- (BOOL)application:(UIApplication *)app openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
+    (void)app; (void)options;
+    if (![[url.scheme lowercaseString] isEqualToString:@"nfcforge"]) return NO;
+    UITabBarController *tabs = (UITabBarController *)self.window.rootViewController;
+    if (![tabs isKindOfClass:[UITabBarController class]]) return NO;
+
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSMutableDictionary<NSString *, NSString *> *q = [NSMutableDictionary dictionary];
+    for (NSURLQueryItem *item in comps.queryItems) {
+        if (item.name && item.value) q[item.name.lowercaseString] = item.value;
+    }
+
+    NSString *host = url.host.lowercaseString ?: @"";
+    if ([host isEqualToString:@"emulate"] && tabs.viewControllers.count >= 3) {
+        UINavigationController *emuNav = tabs.viewControllers[2];
+        EmulateViewController *emuVC = (EmulateViewController *)emuNav.viewControllers.firstObject;
+        if ([emuVC isKindOfClass:[EmulateViewController class]]) {
+            tabs.selectedIndex = 2;
+            NFCForgeVault *v = [NFCForgeVault sharedVault];
+            NFCForgeTagEntry *entry = nil;
+            if (q[@"id"].length) entry = [v entryWithID:q[@"id"]];
+            else if (q[@"name"].length) entry = [v entryWithName:q[@"name"]];
+            else if (q[@"uid"].length) {
+                entry = [[NFCForgeTagEntry alloc] init];
+                entry.name = [NSString stringWithFormat:@"快捷模拟 [%@]", q[@"uid"]];
+                entry.technology = 1;
+                entry.uidHex = q[@"uid"];
+            }
+            NSInteger secs = q[@"seconds"].length ? [q[@"seconds"] integerValue] : 30;
+            if (entry) {
+                [emuVC preloadAndStartEmulationForEntry:entry autoStopSeconds:secs];
+            }
+            return YES;
+        }
+    } else if ([host isEqualToString:@"read"] && tabs.viewControllers.count >= 1) {
+        tabs.selectedIndex = 0;
+        return YES;
+    }
+    return NO;
+}
+
 @end

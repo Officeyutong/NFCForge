@@ -106,6 +106,13 @@
     [row2 addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"ChipScope" color:[NFCForgeTheme accentEmerald] target:self action:@selector(toggleChipscope)]];
     [toolStack addArrangedSubview:row2];
 
+    UIButton *msProbeBtn = [NFCForgeTheme makePrimaryButtonWithTitle:@"MagSafe 配件深度探测（背部线圈）"
+                                                            iconName:@"magsafe.batterypack.fill"
+                                                               color:[NFCForgeTheme accentBlue]
+                                                              target:self
+                                                              action:@selector(runMagSafeProbe)];
+    [toolStack addArrangedSubview:msProbeBtn];
+
     UIStackView *gainRow = [[UIStackView alloc] init];
     gainRow.axis = UILayoutConstraintAxisHorizontal;
     gainRow.spacing = 8;
@@ -234,6 +241,31 @@
                              temp ? temp.doubleValue : 0.0, msSil, extOK ? @"OK" : @"FAIL"]];
         });
     });
+}
+
+- (void)runMagSafeProbe {
+    [NFCForgeTheme hapticMedium];
+    [self appendLog:@"[MagSafe 探测] 请将 MagSafe 保护壳 / 卡包 / 外接电池吸附在手机背面中央…"];
+    __weak typeof(self) weakSelf = self;
+    [[NFCForgeClient sharedClient] probeMagSafeAccessoryWithProgress:^(NSString *step) {
+        [weakSelf appendLog:[NSString stringWithFormat:@"• %@", step]];
+    } completion:^(NFCForgeTagEntry *entry, NSDictionary *details, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (err) {
+                [NFCForgeTheme hapticError];
+                [weakSelf appendLog:[NSString stringWithFormat:@"[MagSafe 探测失败] %@", err.localizedDescription]];
+            } else if (entry) {
+                [NFCForgeTheme hapticSuccess];
+                [weakSelf appendLog:[NSString stringWithFormat:@"\n=== MagSafe 配件探测结果 ===\n%@", entry.parsedSummary ?: entry.name]];
+                if (entry.memoryBlocks.count > 0) {
+                    NSArray *ks = [entry.memoryBlocks.allKeys sortedArrayUsingSelector:@selector(compare:)];
+                    for (NSString *k in ks) {
+                        [weakSelf appendLog:[NSString stringWithFormat:@"  %@: %@", k, entry.memoryBlocks[k]]];
+                    }
+                }
+            }
+        });
+    }];
 }
 
 - (void)toggleFieldDetect {

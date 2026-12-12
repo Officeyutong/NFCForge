@@ -32,6 +32,11 @@ typedef NSData * _Nullable (^NFCForgeRawTransceiveBlock)(NSData *tx, NSError * _
                 progress:(nullable void (^)(NSString *step))progress
                    error:(NSError * _Nullable * _Nullable)error;
 
+// Enumerates 35+ common ISO 7816-4 AIDs on the connected tag and returns array of hit dictionaries
+// ({@"name", @"aid", @"sw", @"label", @"fciHex"}).
++ (NSArray<NSDictionary<NSString *, NSString *> *> *)enumerateAIDsWithTransceive:(NFCForgeRawTransceiveBlock)transceive
+                                                                        progress:(nullable void (^)(NSString *step))progress;
+
 @end
 
 NS_ASSUME_NONNULL_END

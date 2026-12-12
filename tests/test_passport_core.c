@@ -3,6 +3,7 @@
 #include <string.h>
 #include "NFCForgeCore.h"
 #include "NFCForgePassportCore.h"
+#include "NFCForgeCryptoPro.h"
 
 static void hex_to_bytes(const char *hex, uint8_t *out, size_t expected) {
     size_t n = strlen(hex);
@@ -137,6 +138,82 @@ int main(void) {
     assert(p2[0] == (0xC3 ^ 0xD4 ^ 0xE5 ^ 0xF6));
     assert(p2[2] == 0x00 && p2[3] == 0x00);
 
-    printf("ALL NFCForgeCore & NFCForgePassportCore unit tests PASSED\n");
+    // 6. SHA-256 FIPS 180-4 ("abc")
+    uint8_t sha256Out[32];
+    nfc_sha256((const uint8_t *)"abc", 3, sha256Out);
+    assert_hex_eq("SHA-256(abc)", sha256Out, 32,
+                  "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD");
+
+    // 7. AES-128 & AES-256 FIPS 197 + RFC 4493 AES-128-CMAC
+    uint8_t aesKey128[16], aesPt[16], aesCt[16], aesDec[16];
+    hex_to_bytes("000102030405060708090A0B0C0D0E0F", aesKey128, 16);
+    hex_to_bytes("00112233445566778899AABBCCDDEEFF", aesPt, 16);
+    nfc_aes_encrypt_block(aesKey128, 16, aesPt, aesCt);
+    assert_hex_eq("AES-128-ENC", aesCt, 16, "69C4E0D86A7B0430D8CDB78070B4C55A");
+    nfc_aes_decrypt_block(aesKey128, 16, aesCt, aesDec);
+    assert(memcmp(aesDec, aesPt, 16) == 0);
+
+    uint8_t aesKey256[32];
+    hex_to_bytes("000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F", aesKey256, 32);
+    nfc_aes_encrypt_block(aesKey256, 32, aesPt, aesCt);
+    assert_hex_eq("AES-256-ENC", aesCt, 16, "8EA2B7CA516745BFEAFC49904B496089");
+    nfc_aes_decrypt_block(aesKey256, 32, aesCt, aesDec);
+    assert(memcmp(aesDec, aesPt, 16) == 0);
+
+    // RFC 4493 AES-128-CMAC empty & 16-byte message
+    uint8_t cmacKey[16], cmacOut[16], cmacMsg16[16];
+    hex_to_bytes("2B7E151628AED2A6ABF7158809CF4F3C", cmacKey, 16);
+    nfc_aes_cmac(cmacKey, 16, NULL, 0, cmacOut);
+    assert_hex_eq("RFC4493 CMAC(empty)", cmacOut, 16, "BB1D6929E95937287FA37D129B756746");
+    hex_to_bytes("6BC1BEE22E409F96E93D7E117393172A", cmacMsg16, 16);
+    nfc_aes_cmac(cmacKey, 16, cmacMsg16, 16, cmacOut);
+    assert_hex_eq("RFC4493 CMAC(16B)", cmacOut, 16, "070A16B46B4D4144F79BDD9DD04A287C");
+
+    // 8. Elliptic Curves P-256 (12) & BrainpoolP256r1 (13) PACE-GM commutativity:
+    // Alice: G_A' = s*G + a*(b*G), Bob: G_B' = s*G + b*(a*G) -> MUST BE BIT-IDENTICAL!
+    uint8_t privA[32] = {0}, privB[32] = {0}, nonceS[16] = {0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x01};
+    privA[31] = 0x17; privA[0] = 0x05;
+    privB[31] = 0x29; privB[0] = 0x03;
+    nfc_ec_curve_id_t curves[2] = { NFC_EC_P256, NFC_EC_BRAINPOOL256R1 };
+    for (int ci = 0; ci < 2; ci++) {
+        uint8_t G[65], pubA[65], pubB[65], gmA[65], gmB[65];
+        assert(nfc_ec_get_generator(curves[ci], G));
+        assert(nfc_ec_point_mul(curves[ci], privA, G, pubA));
+        assert(nfc_ec_point_mul(curves[ci], privB, G, pubB));
+        assert(nfc_pace_gm_map_generator(curves[ci], nonceS, 16, privA, pubB, gmA));
+        assert(nfc_pace_gm_map_generator(curves[ci], nonceS, 16, privB, pubA, gmB));
+        assert(memcmp(gmA, gmB, 65) == 0);
+    }
+
+    // 9. EF.SOD SHA-256 hash integrity verifier
+    uint8_t fakeDG1[8] = {0x61, 0x06, 0x5F, 0x1F, 0x03, 'P', '<', 'C'};
+    uint8_t dg1Hash[32];
+    nfc_sha256(fakeDG1, sizeof(fakeDG1), dg1Hash);
+    // Build minimal LDSSecurityObject SEQUENCE { INT 0, SEQ { OID sha256 }, SEQ { SEQ { INT 1, OCTET dg1Hash } } }
+    uint8_t sod[80];
+    size_t sp = 0;
+    sod[sp++] = 0x30; sod[sp++] = 57;
+    sod[sp++] = 0x02; sod[sp++] = 0x01; sod[sp++] = 0x00;
+    sod[sp++] = 0x30; sod[sp++] = 11;
+    sod[sp++] = 0x06; sod[sp++] = 9;
+    static const uint8_t kSha256Oid[9] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01};
+    memcpy(sod + sp, kSha256Oid, 9); sp += 9;
+    sod[sp++] = 0x30; sod[sp++] = 39;
+    sod[sp++] = 0x30; sod[sp++] = 37;
+    sod[sp++] = 0x02; sod[sp++] = 0x01; sod[sp++] = 0x01;
+    sod[sp++] = 0x04; sod[sp++] = 32;
+    memcpy(sod + sp, dg1Hash, 32); sp += 32;
+    nfc_dg_blob_t blobs[1] = {{ .dgNum = 1, .data = fakeDG1, .len = sizeof(fakeDG1) }};
+    nfc_sod_verify_result_t vr;
+    assert(nfc_icao_verify_sod(sod, sp, blobs, 1, &vr));
+    assert(vr.checked == 1 && vr.matched == 1 && strcmp(vr.hashAlg, "SHA-256") == 0);
+
+    // 10. Expanded ECP 2.0 decoder
+    uint8_t ecpHomeKey[10] = {0x6A, 0x02, 0x89, 0x05, 0x02, 0x00, 0xAA, 0xBB, 0xCC, 0xDD};
+    char ecpBuf[160];
+    assert(nfc_ecp_decode(ecpHomeKey, sizeof(ecpHomeKey), ecpBuf, sizeof(ecpBuf)));
+    assert(strstr(ecpBuf, "Home Key") != NULL);
+
+    printf("ALL NFCForgeCore, PassportCore & CryptoPro unit tests PASSED\n");
     return 0;
 }

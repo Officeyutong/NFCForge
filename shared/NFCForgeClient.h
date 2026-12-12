@@ -115,6 +115,25 @@ typedef NS_ENUM(NSInteger, NFCForgeCloneMode) {
              progress:(nullable void (^)(NSString *logLine))progress
            completion:(void (^)(BOOL success, NSString *summary, NSError * _Nullable error))completion;
 
+// Enumerate 35+ common ISO 7816-4 AIDs on the next tapped card
+- (void)enumerateAIDsWithAntenna:(NFCForgeAntenna)antenna
+                        progress:(nullable void (^)(NSString *step))progress
+                      completion:(void (^)(NFCForgeTagEntry * _Nullable tag, NSArray<NSDictionary<NSString *, NSString *> *> * _Nullable hits, NSError * _Nullable error))completion;
+
+// NTAG213/215/216 password tool: verify (isAuthOnly), set password+PACK+AUTH0, or clear (isClear -> AUTH0=0xFF)
+- (void)ntagPasswordWithPassword:(nullable NSData *)pwd4
+                            pack:(nullable NSData *)pack2
+                       auth0Page:(uint8_t)auth0Page
+                 currentPassword:(nullable NSData *)curPwd4
+                      isAuthOnly:(BOOL)isAuthOnly
+                         isClear:(BOOL)isClear
+                         antenna:(NFCForgeAntenna)antenna
+                      completion:(void (^)(BOOL success, NSString *summary, NSError * _Nullable error))completion;
+
+// Deep probe Apple MagSafe accessory (case / wallet / battery) via back Hammerfest coil
+- (void)probeMagSafeAccessoryWithProgress:(nullable void (^)(NSString *step))progress
+                               completion:(void (^)(NFCForgeTagEntry * _Nullable entry, NSDictionary * _Nullable details, NSError * _Nullable error))completion;
+
 // ============================================================================
 // 4. Emulation (NDEF Type 4 Tag, ISO-DEP HCE, Extended NCI Listen A/B/F)
 // ============================================================================

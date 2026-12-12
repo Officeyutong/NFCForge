@@ -4,4 +4,5 @@
 
 @interface EmulateViewController : UIViewController
 - (void)preloadTagEntryForEmulation:(NFCForgeTagEntry *)entry;
+- (void)preloadAndStartEmulationForEntry:(NFCForgeTagEntry *)entry autoStopSeconds:(NSInteger)seconds;
 @end

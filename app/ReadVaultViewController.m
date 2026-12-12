@@ -1,9 +1,12 @@
 #import "ReadVaultViewController.h"
 #import "EmulateViewController.h"
+#import "MRZScannerViewController.h"
 #import "NFCForgeUI.h"
 #import "NFCForgeClient.h"
 #import "NFCForgeVault.h"
+#import "NFCForgeInterop.h"
 #import "NFCForgePassportCore.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #pragma mark - Custom Aemulo-style Mini Card Cell
 
@@ -167,6 +170,14 @@
         [root.widthAnchor constraintEqualToAnchor:scroll.widthAnchor constant:-32],
     ]];
 
+    // Section 0: Camera OCR MRZ Scanner (AVFoundation + Vision)
+    UIButton *camBtn = [NFCForgeTheme makePrimaryButtonWithTitle:@"相机实时扫描机读码 (MRZ OCR)"
+                                                        iconName:@"camera.viewfinder"
+                                                           color:[NFCForgeTheme accentBlue]
+                                                          target:self
+                                                          action:@selector(openCameraMRZ)];
+    [root addArrangedSubview:camBtn];
+
     // Section 1: Manual 3-tuple fields
     UIStackView *fStack = [[UIStackView alloc] init];
     fStack.axis = UILayoutConstraintAxisVertical;
@@ -240,6 +251,23 @@
                                                          target:self
                                                          action:@selector(submitTap)];
     [root addArrangedSubview:goBtn];
+}
+
+- (void)openCameraMRZ {
+    [self.view endEditing:YES];
+    MRZScannerViewController *cam = [[MRZScannerViewController alloc] init];
+    __weak typeof(self) weakSelf = self;
+    cam.onMRZRecognized = ^(NSString *docNo, NSString *dob, NSString *exp, NSString *rawLines) {
+        weakSelf.docField.text = docNo;
+        weakSelf.dobField.text = dob;
+        weakSelf.expField.text = exp;
+        weakSelf.mrzPasteView.text = rawLines;
+        weakSelf.hintLabel.textColor = [NFCForgeTheme accentEmerald];
+        weakSelf.hintLabel.text = [NSString stringWithFormat:@"相机已识别 MRZ：证件号 %@ · 出生 %@ · 有效 %@（点下方按钮立即读取）", docNo, dob, exp];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:cam];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)dismissKeyboard {
@@ -536,7 +564,7 @@
 
 #pragma mark - ReadVaultViewController
 
-@interface ReadVaultViewController () <UITableViewDataSource, UITableViewDelegate>
+@interface ReadVaultViewController () <UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, strong) NFCForgeCardVisualView *heroCard;
 @property (nonatomic, strong) UIButton *quickEmulateBtn;
 @property (nonatomic, strong) UIButton *quickCloneBtn;
@@ -712,13 +740,18 @@
     UIStackView *vaultHdr = [[UIStackView alloc] init];
     vaultHdr.axis = UILayoutConstraintAxisHorizontal;
     vaultHdr.alignment = UIStackViewAlignmentCenter;
+    vaultHdr.spacing = 6;
     UILabel *vh = [[UILabel alloc] init];
     vh.text = @"已保存卡包";
     vh.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
     self.vaultCountLabel = [NFCForgeTheme makeBadgeLabelWithText:@"0 张卡片" color:[NFCForgeTheme accentBlue]];
+    UIButton *importBtn = [NFCForgeTheme makeChipButtonWithTitle:@"导入 .nfc/.mfd" color:[NFCForgeTheme accentBlue] target:self action:@selector(importExternalDump)];
+    UIButton *keysBtn   = [NFCForgeTheme makeChipButtonWithTitle:@"密钥本" color:[NFCForgeTheme accentPurple] target:self action:@selector(editMifareKeys)];
     [vaultHdr addArrangedSubview:vh];
-    [vaultHdr addArrangedSubview:[UIView new]];
     [vaultHdr addArrangedSubview:self.vaultCountLabel];
+    [vaultHdr addArrangedSubview:[UIView new]];
+    [vaultHdr addArrangedSubview:importBtn];
+    [vaultHdr addArrangedSubview:keysBtn];
     [root addArrangedSubview:vaultHdr];
 
     self.emptyVaultLabel = [[UILabel alloc] init];
@@ -1205,7 +1238,17 @@
                                                              contentView:sumLbl]];
     }
 
-    // 4. Raw Technical Console Dump
+    // 4. Raw Technical Console Dump + Flipper / PM3 Export strip
+    if (entry) {
+        UIStackView *expRow = [[UIStackView alloc] init];
+        expRow.axis = UILayoutConstraintAxisHorizontal;
+        expRow.distribution = UIStackViewDistributionFillEqually;
+        expRow.spacing = 8;
+        [expRow addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"导出 Flipper .nfc" color:[NFCForgeTheme accentAmber] target:self action:@selector(exportFlipperNFC)]];
+        [expRow addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"导出 PM3 .mfd/.bin" color:[NFCForgeTheme accentPurple] target:self action:@selector(exportRawMFD)]];
+        [stack addArrangedSubview:expRow];
+    }
+
     UITextView *tv = [NFCForgeTheme makeConsoleTextViewWithPlaceholder:body height:320];
     [stack addArrangedSubview:[NFCForgeTheme makeSectionCardWithTitle:@"完整原始数据与芯片参数"
                                                             iconName:@"terminal.fill"
@@ -1232,6 +1275,116 @@
     UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
     UIViewController *top = self.presentedViewController ?: self;
     [top presentViewController:avc animated:YES completion:nil];
+}
+
+- (void)exportFlipperNFC {
+    if (!self.lastEntry) return;
+    NSString *nfcText = [NFCForgeInterop exportFlipperNFCString:self.lastEntry];
+    NSString *safeName = [[self.lastEntry.name ?: @"card" componentsSeparatedByCharactersInSet:[[NSCharacterSet alphanumericCharacterSet] invertedSet]] componentsJoinedByString:@"_"];
+    if (!safeName.length) safeName = @"card";
+    NSURL *tmp = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.nfc", safeName]]];
+    [nfcText writeToURL:tmp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[tmp] applicationActivities:nil];
+    [(self.presentedViewController ?: self) presentViewController:avc animated:YES completion:nil];
+}
+
+- (void)exportRawMFD {
+    if (!self.lastEntry) return;
+    NSError *err = nil;
+    NSData *raw = [NFCForgeInterop exportRawDumpData:self.lastEntry error:&err];
+    if (!raw.length) {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"无法导出 .mfd"
+                                                                    message:err.localizedDescription ?: @"请先使用 MIFARE 读取或开启存储页转储。"
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+        [(self.presentedViewController ?: self) presentViewController:ac animated:YES completion:nil];
+        return;
+    }
+    NSString *ext = (raw.length == 1024 || raw.length == 4096) ? @"mfd" : @"bin";
+    NSURL *tmp = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"NFCForge_%@.%@", self.lastEntry.uidHex ?: @"dump", ext]]];
+    [raw writeToURL:tmp atomically:YES];
+    UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[tmp] applicationActivities:nil];
+    [(self.presentedViewController ?: self) presentViewController:avc animated:YES completion:nil];
+}
+
+- (void)importExternalDump {
+    [NFCForgeTheme hapticLight];
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:YES];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    NSString *base = [[url.lastPathComponent stringByDeletingPathExtension] copy];
+    NSString *ext = url.pathExtension.lowercaseString;
+    NSError *err = nil;
+    NFCForgeTagEntry *imported = nil;
+    if ([ext isEqualToString:@"nfc"] || [ext isEqualToString:@"txt"]) {
+        NSString *txt = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:&err];
+        if (txt.length) imported = [NFCForgeInterop importFlipperNFCString:txt defaultName:base error:&err];
+    } else {
+        NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&err];
+        if (data.length) imported = [NFCForgeInterop importRawDumpData:data defaultName:base error:&err];
+    }
+    if (imported) {
+        [[NFCForgeVault sharedVault] saveEntry:imported error:nil];
+        self.lastEntry = imported;
+        self.lastRawInspectorText = [self formatTagEntry:imported];
+        [self.heroCard configureWithEntry:imported];
+        [self reloadVault];
+        [self updateQuickButtons];
+        [NFCForgeTheme hapticSuccess];
+        self.statusHintLabel.text = [NSString stringWithFormat:@"导入成功：%@（可直接模拟或复制写白卡）", imported.name];
+    } else {
+        [NFCForgeTheme hapticError];
+        self.statusHintLabel.text = [NSString stringWithFormat:@"导入失败：%@", err.localizedDescription ?: @"文件格式不支持"];
+    }
+}
+
+- (void)editMifareKeys {
+    [NFCForgeTheme hapticLight];
+    UIViewController *vc = [[UIViewController alloc] init];
+    vc.title = @"MIFARE 自定义密钥本";
+    vc.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+
+    UITextView *tv = [[UITextView alloc] init];
+    tv.translatesAutoresizingMaskIntoConstraints = NO;
+    tv.font = [UIFont monospacedSystemFontOfSize:13.5 weight:UIFontWeightMedium];
+    tv.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    tv.textColor = [UIColor labelColor];
+    tv.layer.cornerRadius = 14;
+    tv.textContainerInset = UIEdgeInsetsMake(12, 12, 12, 12);
+    tv.autocorrectionType = UITextAutocorrectionTypeNo;
+    tv.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+    tv.text = [[NFCForgeVault sharedVault] customMifareKeysRawText];
+    tv.inputAccessoryView = [NFCForgeTheme makeKeyboardDoneToolbarWithTarget:nil action:@selector(resignFirstResponder)];
+    [vc.view addSubview:tv];
+
+    UILayoutGuide *s = vc.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [tv.topAnchor constraintEqualToAnchor:s.topAnchor constant:12],
+        [tv.leadingAnchor constraintEqualToAnchor:s.leadingAnchor constant:14],
+        [tv.trailingAnchor constraintEqualToAnchor:s.trailingAnchor constant:-14],
+        [tv.bottomAnchor constraintEqualToAnchor:s.bottomAnchor constant:-14],
+    ]];
+
+    vc.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"取消" style:UIBarButtonItemStylePlain target:self action:@selector(dismissModal)];
+    __weak typeof(self) weakSelf = self;
+    UIBarButtonItem *saveItem = [[UIBarButtonItem alloc] initWithPrimaryAction:[UIAction actionWithTitle:@"保存" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+        (void)action;
+        [[NFCForgeVault sharedVault] saveCustomMifareKeysRawText:tv.text ?: @"" error:nil];
+        NSUInteger cnt = [[NFCForgeVault sharedVault] customMifareKeys].count;
+        weakSelf.statusHintLabel.text = [NSString stringWithFormat:@"已保存自定义 MIFARE 密钥本（共 %lu 个有效 6 字节密钥）", (unsigned long)cnt];
+        [NFCForgeTheme hapticSuccess];
+        [weakSelf dismissViewControllerAnimated:YES completion:nil];
+    }]];
+    vc.navigationItem.rightBarButtonItem = saveItem;
+
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)copyInspectorText {

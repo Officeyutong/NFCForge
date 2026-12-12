@@ -34,6 +34,19 @@
     </dict>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>用于实时扫描电子护照或港澳台通行证底部的机读码 (MRZ) 以解锁 NFC 芯片资料与人像。</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.nfcforge.app</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>nfcforge</string>
+            </array>
+        </dict>
+    </array>
     <key>MinimumOSVersion</key>
     <string>15.0</string>
     <key>UIDeviceFamily</key>

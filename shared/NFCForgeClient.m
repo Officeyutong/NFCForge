@@ -661,9 +661,11 @@ static NSData * _Nullable safeTagData(id tag, SEL sel) {
     opts.enableExtendedPolling = YES; // Unlocks MiFareStd bit in NFDriverTagDiscoveryNtf!
     opts.skipMifareClassify = NO;
 
-    // Build combined key list (custom + built-in defaults)
+    // Build combined key list (explicit custom + persistent Vault dictionary + built-in defaults)
     NSMutableArray<NSData *> *allKeys = [NSMutableArray array];
     if (customKeys) [allKeys addObjectsFromArray:customKeys];
+    NSArray<NSData *> *vaultKeys = [[NFCForgeVault sharedVault] customMifareKeys];
+    if (vaultKeys.count) [allKeys addObjectsFromArray:vaultKeys];
     for (size_t i = 0; i < nfc_mifare_default_key_count(); i++) {
         [allKeys addObject:[NSData dataWithBytes:nfc_mifare_default_key_at(i) length:6]];
     }
@@ -975,9 +977,11 @@ static NFCForgeCloneMode resolveCloneMode(NFCForgeTagEntry *src, NFCForgeCloneMo
             }
             const uint8_t *tUid4 = (const uint8_t *)targetUID.bytes + (targetUID.length - 4);
 
-            // Build target blank auth key list (custom keys + factory FFFFFFFFFFFF + built-in defaults)
+            // Build target blank auth key list (custom + Vault dictionary + factory FFFFFFFFFFFF + built-in defaults)
             NSMutableArray<NSData *> *blankKeys = [NSMutableArray array];
             if (opts.targetBlankKeys) [blankKeys addObjectsFromArray:opts.targetBlankKeys];
+            NSArray<NSData *> *vaultKeys = [[NFCForgeVault sharedVault] customMifareKeys];
+            if (vaultKeys.count) [blankKeys addObjectsFromArray:vaultKeys];
             for (size_t i = 0; i < nfc_mifare_default_key_count(); i++) {
                 [blankKeys addObject:[NSData dataWithBytes:nfc_mifare_default_key_at(i) length:6]];
             }
@@ -1226,6 +1230,220 @@ static NFCForgeCloneMode resolveCloneMode(NFCForgeTagEntry *src, NFCForgeCloneMo
         if (handled) return;
         handled = YES;
         if (completion) completion(NO, @"", error);
+    }];
+}
+
+- (void)enumerateAIDsWithAntenna:(NFCForgeAntenna)antenna
+                        progress:(nullable void (^)(NSString *))progress
+                      completion:(void (^)(NFCForgeTagEntry * _Nullable, NSArray<NSDictionary<NSString *, NSString *> *> * _Nullable, NSError * _Nullable))completion {
+    NFCForgeReadOptions *opts = [[NFCForgeReadOptions alloc] init];
+    opts.antenna = antenna;
+    opts.technologyMask = 0x03; // ISO 14443-A | ISO 14443-B
+    opts.continuous = YES;
+    opts.readNDEF = NO;
+    opts.autoParseSmartCard = NO;
+    opts.dumpMemory = NO;
+
+    __weak typeof(self) weakSelf = self;
+    __block BOOL handled = NO;
+    [self startReadingWithOptions:opts onTag:^(NFCForgeTagEntry *entry, id rawTag, id session) {
+        if (handled) return;
+        handled = YES;
+        BOOL isMagSafe = [session isKindOfClass:[NFAccessoryReaderSession class]];
+        NSError *connErr = nil;
+        BOOL ok = isMagSafe ? [(NFAccessoryReaderSession *)session connectTag:rawTag error:&connErr]
+                            : [(NFReaderSession *)session connectTag:rawTag error:&connErr];
+        if (!ok) {
+            [weakSelf stopReading];
+            if (completion) completion(entry, nil, connErr ?: [NSError errorWithDomain:@"NFCForgeAID" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"连接卡片失败"}]);
+            return;
+        }
+        NFCForgeRawTransceiveBlock txBlock = ^NSData * _Nullable (NSData *txData, NSError **txErr) {
+            return isMagSafe ? [(NFAccessoryReaderSession *)session transceive:txData error:txErr]
+                             : [(NFReaderSession *)session transceive:txData error:txErr];
+        };
+        NSArray *hits = [NFCForgeSmartParser enumerateAIDsWithTransceive:txBlock progress:progress];
+        if (isMagSafe) [(NFAccessoryReaderSession *)session disconnectTag:nil];
+        else [(NFReaderSession *)session disconnectTagWithError:nil];
+        [weakSelf stopReading];
+        if (completion) completion(entry, hits, nil);
+    } onError:^(NSError *error) {
+        if (handled) return;
+        handled = YES;
+        if (completion) completion(nil, nil, error);
+    }];
+}
+
+- (void)ntagPasswordWithPassword:(nullable NSData *)pwd4
+                            pack:(nullable NSData *)pack2
+                       auth0Page:(uint8_t)auth0Page
+                 currentPassword:(nullable NSData *)curPwd4
+                      isAuthOnly:(BOOL)isAuthOnly
+                         isClear:(BOOL)isClear
+                         antenna:(NFCForgeAntenna)antenna
+                      completion:(void (^)(BOOL, NSString *, NSError * _Nullable))completion {
+    NFCForgeReadOptions *opts = [[NFCForgeReadOptions alloc] init];
+    opts.antenna = antenna;
+    opts.technologyMask = 0x01; // ISO 14443-A
+    opts.continuous = YES;
+    opts.readNDEF = NO;
+    opts.autoParseSmartCard = NO;
+
+    __weak typeof(self) weakSelf = self;
+    __block BOOL handled = NO;
+    [self startReadingWithOptions:opts onTag:^(NFCForgeTagEntry *entry, id rawTag, id session) {
+        if (handled) return;
+        handled = YES;
+        BOOL isMagSafe = [session isKindOfClass:[NFAccessoryReaderSession class]];
+        NSError *connErr = nil;
+        BOOL ok = isMagSafe ? [(NFAccessoryReaderSession *)session connectTag:rawTag error:&connErr]
+                            : [(NFReaderSession *)session connectTag:rawTag error:&connErr];
+        if (!ok) {
+            [weakSelf stopReading];
+            if (completion) completion(NO, @"", connErr ?: [NSError errorWithDomain:@"NFCForgeNTAG" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"连接 NTAG 卡片失败"}]);
+            return;
+        }
+        NSData * (^txFn)(NSData *, NSError **) = ^NSData *(NSData *d, NSError **e) {
+            return isMagSafe ? [(NFAccessoryReaderSession *)session transceive:d error:e]
+                             : [(NFReaderSession *)session transceive:d error:e];
+        };
+
+        // 1. Identify NTAG213/215/216 config pages via GET_VERSION (0x60)
+        uint8_t gv = 0x60;
+        NSData *ver = txFn([NSData dataWithBytes:&gv length:1], nil);
+        uint8_t cfg0Page = 0x29; // Default NTAG213
+        NSString *model = @"NTAG213 (默认)";
+        if (ver.length >= 8) {
+            uint8_t sz = ((const uint8_t *)ver.bytes)[6];
+            if (sz == 0x11) { cfg0Page = 0x83; model = @"NTAG215"; }
+            else if (sz == 0x13) { cfg0Page = 0xE3; model = @"NTAG216"; }
+            else if (sz == 0x0F) { cfg0Page = 0x29; model = @"NTAG213"; }
+        }
+        uint8_t pwdPage  = (uint8_t)(cfg0Page + 2);
+        uint8_t packPage = (uint8_t)(cfg0Page + 3);
+
+        // 2. Authenticate with currentPassword (or pwd4 if auth-only)
+        NSData *authKey = isAuthOnly ? pwd4 : curPwd4;
+        NSString *packHex = nil;
+        if (authKey.length == 4) {
+            uint8_t authCmd[5] = { 0x1B, 0, 0, 0, 0 };
+            memcpy(authCmd + 1, authKey.bytes, 4);
+            NSError *ae = nil;
+            NSData *ar = txFn([NSData dataWithBytes:authCmd length:5], &ae);
+            if (!ar || ar.length < 2 || ae) {
+                if (isMagSafe) [(NFAccessoryReaderSession *)session disconnectTag:nil];
+                else [(NFReaderSession *)session disconnectTagWithError:nil];
+                [weakSelf stopReading];
+                if (completion) completion(NO, @"", [NSError errorWithDomain:@"NFCForgeNTAG" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"PWD_AUTH (1B) 密码认证失败（密码错误或芯片不支持 NTAG21x 密码）"}]);
+                return;
+            }
+            packHex = [NFCForgeClient hexStringFromData:[ar subdataWithRange:NSMakeRange(0, 2)] spaced:YES];
+        }
+
+        if (isAuthOnly) {
+            if (isMagSafe) [(NFAccessoryReaderSession *)session disconnectTag:nil];
+            else [(NFReaderSession *)session disconnectTagWithError:nil];
+            [weakSelf stopReading];
+            NSString *sum = [NSString stringWithFormat:@"NTAG 密码认证成功！\n芯片型号：%@\n返回 PACK：%@", model, packHex ?: @"-"];
+            if (completion) completion(YES, sum, nil);
+            return;
+        }
+
+        // Read existing CFG0 page so we only modify byte 3 (AUTH0) safely
+        uint8_t rdCfg[2] = { 0x30, cfg0Page };
+        NSData *cfgData = txFn([NSData dataWithBytes:rdCfg length:2], nil);
+        uint8_t cfg0[4] = { 0x04, 0x00, 0x00, 0xFF };
+        if (cfgData.length >= 4) memcpy(cfg0, cfgData.bytes, 4);
+
+        BOOL writeOK = NO;
+        NSString *sum = @"";
+        if (isClear) {
+            cfg0[3] = 0xFF; // Disable password protection
+            uint8_t wr[6] = { 0xA2, cfg0Page, cfg0[0], cfg0[1], cfg0[2], cfg0[3] };
+            NSError *we = nil;
+            writeOK = (txFn([NSData dataWithBytes:wr length:6], &we) != nil && !we);
+            sum = writeOK ? [NSString stringWithFormat:@"已关闭 %@ 密码保护 (CFG0 Page 0x%02X AUTH0=0xFF)", model, cfg0Page]
+                          : @"写入 AUTH0=0xFF 失败（请提供当前密码完成认证后再清除）";
+        } else {
+            if (pwd4.length != 4) {
+                if (isMagSafe) [(NFAccessoryReaderSession *)session disconnectTag:nil];
+                else [(NFReaderSession *)session disconnectTagWithError:nil];
+                [weakSelf stopReading];
+                if (completion) completion(NO, @"", [NSError errorWithDomain:@"NFCForgeNTAG" code:-3 userInfo:@{NSLocalizedDescriptionKey: @"新密码必须为 4 字节（8 位十六进制）"}]);
+                return;
+            }
+            uint8_t wrPwd[6] = { 0xA2, pwdPage, 0, 0, 0, 0 };
+            memcpy(wrPwd + 2, pwd4.bytes, 4);
+            uint8_t wrPack[6] = { 0xA2, packPage, 0x00, 0x00, 0x00, 0x00 };
+            if (pack2.length == 2) memcpy(wrPack + 2, pack2.bytes, 2);
+            cfg0[3] = auth0Page;
+            uint8_t wrCfg[6] = { 0xA2, cfg0Page, cfg0[0], cfg0[1], cfg0[2], cfg0[3] };
+
+            NSError *e1 = nil, *e2 = nil, *e3 = nil;
+            BOOL r1 = (txFn([NSData dataWithBytes:wrPwd length:6], &e1) != nil && !e1);
+            BOOL r2 = r1 && (txFn([NSData dataWithBytes:wrPack length:6], &e2) != nil && !e2);
+            BOOL r3 = r2 && (txFn([NSData dataWithBytes:wrCfg length:6], &e3) != nil && !e3);
+            writeOK = r3;
+            sum = writeOK ? [NSString stringWithFormat:@"%@ 密码保护设置成功！\nPWD (Page 0x%02X)：%@\nPACK (Page 0x%02X)：%@\nAUTH0 (Page 0x%02X)：起始保护页 %u",
+                             model, pwdPage, [NFCForgeClient hexStringFromData:pwd4 spaced:YES],
+                             packPage, [NFCForgeClient hexStringFromData:[NSData dataWithBytes:wrPack + 2 length:2] spaced:YES],
+                             cfg0Page, auth0Page]
+                          : @"设置 NTAG 密码失败（若芯片已有密码，请先填写当前密码）";
+        }
+        if (isMagSafe) [(NFAccessoryReaderSession *)session disconnectTag:nil];
+        else [(NFReaderSession *)session disconnectTagWithError:nil];
+        [weakSelf stopReading];
+        if (completion) completion(writeOK, sum, writeOK ? nil : [NSError errorWithDomain:@"NFCForgeNTAG" code:-4 userInfo:@{NSLocalizedDescriptionKey: sum}]);
+    } onError:^(NSError *error) {
+        if (handled) return;
+        handled = YES;
+        if (completion) completion(NO, @"", error);
+    }];
+}
+
+- (void)probeMagSafeAccessoryWithProgress:(nullable void (^)(NSString *))progress
+                               completion:(void (^)(NFCForgeTagEntry * _Nullable, NSDictionary * _Nullable, NSError * _Nullable))completion {
+    if (progress) progress(@"正在唤醒背部 MagSafe Hammerfest 线圈并检测配件…");
+    NFAccessoryHardwareManager *ac = [NFAccessoryHardwareManager sharedHardwareManager];
+    NSDictionary *hwInfo = nil;
+    if (ac) {
+        [ac connect];
+        hwInfo = [ac getInfo];
+    }
+    NFCForgeReadOptions *opts = [[NFCForgeReadOptions alloc] init];
+    opts.antenna = NFCForgeAntennaMagSafe;
+    opts.technologyMask = 0x17;
+    opts.continuous = NO;
+    opts.readNDEF = YES;
+    opts.autoParseSmartCard = YES;
+    opts.dumpMemory = YES;
+
+    [self startReadingWithOptions:opts onTag:^(NFCForgeTagEntry *entry, id rawTag, id session) {
+        (void)rawTag; (void)session;
+        NSMutableDictionary *det = [NSMutableDictionary dictionary];
+        if (hwInfo) det[@"hammerfestInfo"] = [[self class] sanitizeForJSON:hwInfo];
+        det[@"tag"] = [entry toDictionary];
+        // Decode Apple MagSafe accessory memory signature if present
+        NSMutableString *msSum = [NSMutableString string];
+        [msSum appendFormat:@"背部 MagSafe 配件探测成功\n协议：%@\nUID：%@\n已读取存储块/页：%lu\n",
+         entry.techName ?: @"-", entry.uidHex ?: @"-", (unsigned long)entry.memoryBlocks.count];
+        if (entry.memoryBlocks.count > 0) {
+            NSString *b0 = entry.memoryBlocks[@"block00"] ?: entry.memoryBlocks[@"page04"];
+            if (b0.length >= 4) {
+                [msSum appendFormat:@"起始载荷特征：%@\n", b0];
+            }
+            if ([entry.uidHex hasPrefix:@"E004"] || [entry.uidHex hasPrefix:@"E002"] || [entry.uidHex hasPrefix:@"E007"]) {
+                [msSum appendString:@"芯片厂商：ISO 15693 NFC 配件芯片（常见于 Apple MagSafe 保护壳 / 卡包 / 外接电池）\n"];
+            }
+        }
+        if (entry.parsedSummary.length) {
+            [msSum appendFormat:@"\n%@", entry.parsedSummary];
+        }
+        entry.parsedSummary = msSum;
+        entry.parsedHeadline = [NSString stringWithFormat:@"MagSafe 配件 · %lu 块/页", (unsigned long)entry.memoryBlocks.count];
+        if (completion) completion(entry, det, nil);
+    } onError:^(NSError *error) {
+        if (completion) completion(nil, hwInfo ? @{@"hammerfestInfo": [[self class] sanitizeForJSON:hwInfo]} : nil, error);
     }];
 }
 

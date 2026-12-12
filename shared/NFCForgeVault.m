@@ -229,4 +229,97 @@
     return added;
 }
 
+#pragma mark - Custom MIFARE Key Dictionary
+
++ (NSString *)keysFilePath {
+    return [[[self vaultFilePath] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"mifare_keys.txt"];
+}
+
+- (NSString *)customMifareKeysRawText {
+    NSString *s = [NSString stringWithContentsOfFile:[[self class] keysFilePath] encoding:NSUTF8StringEncoding error:nil];
+    return s ?: @"# 每行一个 12 位十六进制 6 字节 MIFARE 密钥（支持 # 注释）\n# 例如：\n# A0A1A2A3A4A5\n";
+}
+
+- (NSArray<NSData *> *)customMifareKeys {
+    NSString *raw = [NSString stringWithContentsOfFile:[[self class] keysFilePath] encoding:NSUTF8StringEncoding error:nil];
+    if (!raw.length) return @[];
+    NSMutableArray<NSData *> *out = [NSMutableArray array];
+    for (NSString *ln in [raw componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString *t = [ln stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (!t.length || [t hasPrefix:@"#"] || [t hasPrefix:@"//"]) continue;
+        NSString *clean = [[t stringByReplacingOccurrencesOfString:@" " withString:@""] stringByReplacingOccurrencesOfString:@":" withString:@""];
+        if (clean.length != 12) continue;
+        uint8_t b[6] = {0};
+        BOOL ok = YES;
+        for (int i = 0; i < 6; i++) {
+            unsigned int v = 0;
+            if (sscanf([clean substringWithRange:NSMakeRange((NSUInteger)(i * 2), 2)].UTF8String, "%2x", &v) != 1) { ok = NO; break; }
+            b[i] = (uint8_t)v;
+        }
+        if (ok) [out addObject:[NSData dataWithBytes:b length:6]];
+    }
+    return out;
+}
+
+- (BOOL)saveCustomMifareKeysRawText:(NSString *)rawText error:(NSError **)error {
+    NSString *path = [[self class] keysFilePath];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    return [(rawText ?: @"") writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:error];
+}
+
+#pragma mark - Saved APDU Script Presets
+
++ (NSString *)scriptsFilePath {
+    return [[[self vaultFilePath] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"apdu_scripts.json"];
+}
+
++ (NSArray<NSDictionary<NSString *, NSString *> *> *)defaultAPDUScripts {
+    return @[
+        @{@"name": @"银联 / EMV PPSE 查询", @"commands": @"00A404000E325041592E5359532E444446303100"},
+        @{@"name": @"中国交通联合余额 + 卡号", @"commands": @"00A4040008A00000063201010500\n805C000204\n00B0950000"},
+        @{@"name": @"电子护照 EF.CardAccess + eMRTD", @"commands": @"00A4020C02011C\n00B0000020\n00A4040C07A0000002471001"},
+        @{@"name": @"中国二代身份证芯片 DN (0036)", @"commands": @"0036000008\n0084000008"},
+        @{@"name": @"FIDO2 / YubiKey 版本探测", @"commands": @"00A4040008A0000006472F0001\n80100000010400"},
+        @{@"name": @"GlobalPlatform ISD (安全域)", @"commands": @"00A4040008A000000151000000\n80CA006600"}
+    ];
+}
+
+- (NSArray<NSDictionary<NSString *, NSString *> *> *)allAPDUScripts {
+    NSData *d = [NSData dataWithContentsOfFile:[[self class] scriptsFilePath]];
+    if (d.length) {
+        id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        if ([obj isKindOfClass:[NSArray class]] && [(NSArray *)obj count] > 0) {
+            return (NSArray *)obj;
+        }
+    }
+    return [[self class] defaultAPDUScripts];
+}
+
+- (BOOL)saveAPDUScriptWithName:(NSString *)name commands:(NSString *)commands error:(NSError **)error {
+    if (!name.length || !commands.length) return NO;
+    NSMutableArray *list = [[self allAPDUScripts] mutableCopy];
+    NSUInteger idx = [list indexOfObjectPassingTest:^BOOL(NSDictionary *item, NSUInteger i, BOOL *stop) {
+        return [item[@"name"] isEqualToString:name];
+    }];
+    NSDictionary *entry = @{@"name": name, @"commands": commands};
+    if (idx != NSNotFound) list[idx] = entry;
+    else [list insertObject:entry atIndex:0];
+    NSString *path = [[self class] scriptsFilePath];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:list options:NSJSONWritingPrettyPrinted error:error];
+    return json ? [json writeToFile:path options:NSDataWritingAtomic error:error] : NO;
+}
+
+- (BOOL)deleteAPDUScriptWithName:(NSString *)name error:(NSError **)error {
+    NSMutableArray *list = [[self allAPDUScripts] mutableCopy];
+    [list filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *item, NSDictionary *b) {
+        return ![item[@"name"] isEqualToString:name];
+    }]];
+    NSString *path = [[self class] scriptsFilePath];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:list options:NSJSONWritingPrettyPrinted error:error];
+    return json ? [json writeToFile:path options:NSDataWritingAtomic error:error] : NO;
+}
+
 @end

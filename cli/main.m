@@ -5,6 +5,7 @@
 #import "NFCForgePassportCore.h"
 #import "NFCForgeIPC.h"
 #import "NFCForgeVault.h"
+#import "NFCForgeInterop.h"
 #import "NFCForgeClient.h"
 
 static volatile sig_atomic_t gRunning = 1;
@@ -59,6 +60,9 @@ static void printUsage(void) {
         "           [--mode auto|cuid|ntag|15693] [--no-uid] [--uid-only] [--write-trailers]\n"
         "           [--keys <hex,...>] [--magsafe]\n"
         "                                        Clone saved card/UID onto CUID(Gen2)/FUID, NTAG/UL, or ISO 15693 blank\n"
+        "  aid-scan [--magsafe]                  Enumerate 35+ common ISO 7816-4 AIDs on tapped smartcard\n"
+        "  ntag-pwd (--auth <8hex> | --set <8hex> [--pack <4hex>] [--auth0 <page>] | --clear) [--cur <8hex>] [--magsafe]\n"
+        "  magsafe-probe                         Deep probe Apple MagSafe accessory via back Hammerfest coil\n"
         "  write-ndef --uri <url> | --text <str> [--lang en] | --wifi <ssid>:<pass> | --raw <hex>\n"
         "             [--format] [--lock]\n"
         "  emu-ndef   --uri <url> | --text <str> | --raw <hex> [--writable]\n"
@@ -74,6 +78,8 @@ static void printUsage(void) {
         "  radio      --on|--off                 Toggle NFC radio (via NFCForgeNFCD)\n"
         "  chipscope  --on|--off                 Toggle ChipScope debug notifications (via NFCForgeNFCD)\n"
         "  vault      list | show <name/id> | delete <id> | export <file> | import <file>\n"
+        "             export-flipper <name/id> <out.nfc> | import-flipper <in.nfc> [name]\n"
+        "             export-mfd <name/id> <out.mfd> | import-mfd <in.mfd> [name]\n"
     );
 }
 
@@ -414,6 +420,65 @@ int main(int argc, const char *argv[]) {
             return exitCode;
         }
 
+        if ([cmd isEqualToString:@"aid-scan"]) {
+            NFCForgeAntenna ant = [rest containsObject:@"--magsafe"] ? NFCForgeAntennaMagSafe : NFCForgeAntennaPrimary;
+            fprintf(stderr, "[NFCForge] AID Enumerator (%s, 35+ AIDs)... Tap ISO 7816-4 smartcard.\n",
+                    ant == NFCForgeAntennaMagSafe ? "MagSafe" : "Primary");
+            __block BOOL done = NO;
+            __block int exitCode = 0;
+            [client enumerateAIDsWithAntenna:ant progress:^(NSString *step) {
+                fprintf(stderr, "  [AID] %s\n", step.UTF8String);
+            } completion:^(NFCForgeTagEntry *tag, NSArray *hits, NSError *err) {
+                if (err) { fprintf(stderr, "ERROR: %s\n", err.localizedDescription.UTF8String); exitCode = 1; }
+                else printJSON(@{@"tag": printableEntryDict(tag), @"hits": hits ?: @[]});
+                done = YES;
+            }];
+            pumpRunLoopUntilDone(^BOOL{ return done; });
+            [client stopReading];
+            return exitCode;
+        }
+
+        if ([cmd isEqualToString:@"ntag-pwd"]) {
+            NSData *pwd = nil, *cur = nil, *pack = nil;
+            uint8_t auth0 = 0x04;
+            BOOL authOnly = NO, isClear = [rest containsObject:@"--clear"];
+            NFCForgeAntenna ant = [rest containsObject:@"--magsafe"] ? NFCForgeAntennaMagSafe : NFCForgeAntennaPrimary;
+            for (NSUInteger i = 0; i < rest.count; i++) {
+                if ([rest[i] isEqualToString:@"--auth"] && i + 1 < rest.count) { pwd = [NFCForgeClient dataFromHexString:rest[++i]]; authOnly = YES; }
+                else if ([rest[i] isEqualToString:@"--set"] && i + 1 < rest.count) pwd = [NFCForgeClient dataFromHexString:rest[++i]];
+                else if ([rest[i] isEqualToString:@"--cur"] && i + 1 < rest.count) cur = [NFCForgeClient dataFromHexString:rest[++i]];
+                else if ([rest[i] isEqualToString:@"--pack"] && i + 1 < rest.count) pack = [NFCForgeClient dataFromHexString:rest[++i]];
+                else if ([rest[i] isEqualToString:@"--auth0"] && i + 1 < rest.count) auth0 = (uint8_t)[rest[++i] intValue];
+            }
+            fprintf(stderr, "[NFCForge] NTAG21x password tool... Tap tag.\n");
+            __block BOOL done = NO;
+            __block int exitCode = 0;
+            [client ntagPasswordWithPassword:pwd pack:pack auth0Page:auth0 currentPassword:cur isAuthOnly:authOnly isClear:isClear antenna:ant completion:^(BOOL ok, NSString *summary, NSError *err) {
+                printJSON(@{@"ok": @(ok), @"summary": summary ?: @"", @"error": err ? err.localizedDescription : @""});
+                exitCode = ok ? 0 : 1;
+                done = YES;
+            }];
+            pumpRunLoopUntilDone(^BOOL{ return done; });
+            [client stopReading];
+            return exitCode;
+        }
+
+        if ([cmd isEqualToString:@"magsafe-probe"]) {
+            fprintf(stderr, "[NFCForge] MagSafe accessory deep probe (back Hammerfest coil)... Attach accessory.\n");
+            __block BOOL done = NO;
+            __block int exitCode = 0;
+            [client probeMagSafeAccessoryWithProgress:^(NSString *step) {
+                fprintf(stderr, "  [MagSafe] %s\n", step.UTF8String);
+            } completion:^(NFCForgeTagEntry *entry, NSDictionary *details, NSError *err) {
+                if (err) { fprintf(stderr, "ERROR: %s\n", err.localizedDescription.UTF8String); exitCode = 1; }
+                else printJSON(details ?: printableEntryDict(entry));
+                done = YES;
+            }];
+            pumpRunLoopUntilDone(^BOOL{ return done; });
+            [client stopReading];
+            return exitCode;
+        }
+
         if ([cmd isEqualToString:@"write-ndef"]) {
             NSData *ndef = buildNdefFromArgs(rest);
             if (!ndef.length) { fprintf(stderr, "Specify --uri, --text, --wifi, or --raw\n"); return 1; }
@@ -589,6 +654,38 @@ int main(int argc, const char *argv[]) {
                 NSInteger n = d ? [v importJSONData:d error:&err] : -1;
                 printJSON(@{@"imported": @(n), @"error": err ? err.localizedDescription : @""});
                 return n >= 0 ? 0 : 1;
+            } else if ([sub isEqualToString:@"export-flipper"] && rest.count >= 3) {
+                NFCForgeTagEntry *e = [v entryWithID:rest[1]] ?: [v entryWithName:rest[1]];
+                if (!e) { printJSON(@{@"ok": @NO, @"error": @"not found"}); return 1; }
+                NSError *err = nil;
+                NSString *txt = [NFCForgeInterop exportFlipperNFCString:e];
+                BOOL ok = [txt writeToFile:rest[2] atomically:YES encoding:NSUTF8StringEncoding error:&err];
+                printJSON(@{@"ok": @(ok), @"path": rest[2], @"error": err ? err.localizedDescription : @""});
+                return ok ? 0 : 1;
+            } else if ([sub isEqualToString:@"import-flipper"] && rest.count >= 2) {
+                NSError *err = nil;
+                NSString *txt = [NSString stringWithContentsOfFile:rest[1] encoding:NSUTF8StringEncoding error:&err];
+                NSString *nm = rest.count >= 3 ? rest[2] : [[rest[1] lastPathComponent] stringByDeletingPathExtension];
+                NFCForgeTagEntry *e = txt ? [NFCForgeInterop importFlipperNFCString:txt defaultName:nm error:&err] : nil;
+                BOOL ok = e ? [v saveEntry:e error:&err] : NO;
+                printJSON(@{@"ok": @(ok), @"entry": e ? printableEntryDict(e) : @{}, @"error": err ? err.localizedDescription : @""});
+                return ok ? 0 : 1;
+            } else if ([sub isEqualToString:@"export-mfd"] && rest.count >= 3) {
+                NFCForgeTagEntry *e = [v entryWithID:rest[1]] ?: [v entryWithName:rest[1]];
+                if (!e) { printJSON(@{@"ok": @NO, @"error": @"not found"}); return 1; }
+                NSError *err = nil;
+                NSData *raw = [NFCForgeInterop exportRawDumpData:e error:&err];
+                BOOL ok = raw ? [raw writeToFile:rest[2] options:NSDataWritingAtomic error:&err] : NO;
+                printJSON(@{@"ok": @(ok), @"path": rest[2], @"bytes": @(raw.length), @"error": err ? err.localizedDescription : @""});
+                return ok ? 0 : 1;
+            } else if ([sub isEqualToString:@"import-mfd"] && rest.count >= 2) {
+                NSError *err = nil;
+                NSData *raw = [NSData dataWithContentsOfFile:rest[1] options:0 error:&err];
+                NSString *nm = rest.count >= 3 ? rest[2] : [[rest[1] lastPathComponent] stringByDeletingPathExtension];
+                NFCForgeTagEntry *e = raw ? [NFCForgeInterop importRawDumpData:raw defaultName:nm error:&err] : nil;
+                BOOL ok = e ? [v saveEntry:e error:&err] : NO;
+                printJSON(@{@"ok": @(ok), @"entry": e ? printableEntryDict(e) : @{}, @"error": err ? err.localizedDescription : @""});
+                return ok ? 0 : 1;
             }
         }
 

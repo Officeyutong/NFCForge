@@ -396,34 +396,69 @@ bool nfc_ecp_decode(const uint8_t *frame, size_t len, char *out, size_t max_out)
         // ECP 1.0: 6A 01 <terminalType> <terminalMode> [TCI...]
         const char *tt = "Unknown";
         switch (frame[2]) {
-            case 0x00: tt = "Payment"; break;
-            case 0x01: tt = "Transit"; break;
-            case 0x02: tt = "Access"; break;
-            case 0x03: tt = "Loyalty/VAS"; break;
+            case 0x00: tt = "Apple Pay / Payment"; break;
+            case 0x01: tt = "Express Transit (交通闸机)"; break;
+            case 0x02: tt = "Access Control (门禁)"; break;
+            case 0x03: tt = "Loyalty / Apple VAS"; break;
             default: break;
         }
-        snprintf(out, max_out, "ECP 1.0 | Type=0x%02X (%s) Mode=0x%02X Len=%zu", frame[2], tt, frame[3], len);
+        const char *detail = "";
+        if (frame[2] == 0x01 && len >= 7) {
+            if (frame[4] == 0x00 && frame[5] == 0x00 && frame[6] == 0x01) detail = " [Suica/PASMO]";
+            else if (frame[4] == 0x00 && frame[5] == 0x00 && frame[6] == 0x02) detail = " [Beijing/Shanghai Transit]";
+            else if (frame[4] == 0x00 && frame[5] == 0x00 && frame[6] == 0x03) detail = " [China T-Union 交通联合]";
+            else if (frame[4] == 0x00 && frame[5] == 0x00 && frame[6] == 0x07) detail = " [Octopus 八达通]";
+        }
+        char tci_hex[48] = {0};
+        if (len > 4) {
+            size_t tci_len = (len - 4 > 10) ? 10 : (len - 4);
+            nfc_hex_encode(frame + 4, tci_len, false, tci_hex, sizeof(tci_hex));
+        }
+        snprintf(out, max_out, "ECP 1.0 | %s%s (Type=0x%02X Mode=0x%02X TCI=%s)",
+                 tt, detail, frame[2], frame[3], tci_hex[0] ? tci_hex : "-");
         return true;
     }
     if (ver == 0x02 && len >= 6) {
-        // ECP 2.0: 6A 02 <flags/len> <terminalType> <subType> ...
+        // ECP 2.0: 6A 02 <cfg> <flags> <terminalType> <subType> [TCI/Payload...]
         uint8_t ttype = frame[4];
         uint8_t subtype = frame[5];
         const char *tt = "Unknown";
+        const char *subDesc = "";
         switch (ttype) {
-            case 0x00: tt = "Payment"; break;
-            case 0x01: tt = "Transit"; break;
-            case 0x02: tt = "Access (HomeKey/Hotel/Corp)"; break;
-            case 0x03: tt = "Identity / Digital Car Key"; break;
-            case 0x05: tt = "GymKit / Accessory"; break;
-            default: break;
+            case 0x00:
+                tt = "Payment / Generic";
+                break;
+            case 0x01:
+                tt = "Express Transit (快捷交通)";
+                if (subtype == 0x01) subDesc = " · Open-Loop EMV";
+                else if (subtype == 0x02) subDesc = " · Closed-Loop Transit";
+                break;
+            case 0x02:
+                tt = "Access Control (门禁)";
+                if (subtype == 0x00) subDesc = " · Apple Home Key / 家庭钥匙";
+                else if (subtype == 0x01) subDesc = " · Corporate / HID / 办公门禁";
+                else if (subtype == 0x02) subDesc = " · Hotel / Campus Key";
+                else if (subtype == 0x06) subDesc = " · HomeKit Reader";
+                break;
+            case 0x03:
+                tt = "Identity / Digital Car Key";
+                if (subtype == 0x00) subDesc = " · CCC CarKey (数字车钥匙)";
+                else if (subtype == 0x01) subDesc = " · Mobile ID / ISO 18013-5";
+                break;
+            case 0x05:
+                tt = "Accessory / GymKit";
+                if (subtype == 0x01) subDesc = " · GymKit Fitness";
+                break;
+            default:
+                break;
         }
         char tci_hex[64] = {0};
         if (len > 6) {
             size_t tci_len = (len - 6 > 12) ? 12 : (len - 6);
             nfc_hex_encode(frame + 6, tci_len, false, tci_hex, sizeof(tci_hex));
         }
-        snprintf(out, max_out, "ECP 2.0 | Type=0x%02X (%s) Sub=0x%02X TCI/Payload=%s", ttype, tt, subtype, tci_hex[0] ? tci_hex : "-");
+        snprintf(out, max_out, "ECP 2.0 | %s%s (Type=0x%02X Sub=0x%02X TCI=%s)",
+                 tt, subDesc, ttype, subtype, tci_hex[0] ? tci_hex : "-");
         return true;
     }
     return false;

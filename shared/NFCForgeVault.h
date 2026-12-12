@@ -48,6 +48,16 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)deleteEntryWithID:(NSString *)entryID error:(NSError * _Nullable * _Nullable)error;
 - (nullable NSData *)exportJSONData:(NSError * _Nullable * _Nullable)error;
 - (NSInteger)importJSONData:(NSData *)data error:(NSError * _Nullable * _Nullable)error;
+
+// Custom MIFARE Classic 6-byte key dictionary (persisted to mifare_keys.txt, shared between App & CLI)
+- (NSArray<NSData *> *)customMifareKeys;
+- (NSString *)customMifareKeysRawText;
+- (BOOL)saveCustomMifareKeysRawText:(NSString *)rawText error:(NSError * _Nullable * _Nullable)error;
+
+// Reusable APDU script presets (persisted to apdu_scripts.json, pre-populated with built-in Chinese presets)
+- (NSArray<NSDictionary<NSString *, NSString *> *> *)allAPDUScripts;
+- (BOOL)saveAPDUScriptWithName:(NSString *)name commands:(NSString *)commands error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)deleteAPDUScriptWithName:(NSString *)name error:(NSError * _Nullable * _Nullable)error;
 @end
 
 NS_ASSUME_NONNULL_END

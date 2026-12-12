@@ -1,5 +1,6 @@
 #import "NFCForgeSmartParser.h"
 #import "NFCForgePassportCore.h"
+#import "NFCForgeCryptoPro.h"
 #import "NFCForgeCore.h"
 #import "NFCForgeClient.h"
 #import <CoreFoundation/CoreFoundation.h>
@@ -626,17 +627,20 @@ static NSData * _Nullable smSendAPDU(nfc_bac_session_t *sess,
     return [NSData dataWithBytes:plain length:(size_t)pLen];
 }
 
-static NSData * _Nullable readProtectedEF(nfc_bac_session_t *sess,
-                                          NFCForgeRawTransceiveBlock tx,
-                                          uint16_t fid,
-                                          size_t maxBytes,
-                                          void (^ _Nullable onChunk)(size_t got, size_t total)) {
+typedef NSData * _Nullable (^NFCForgeSMSendBlock)(uint8_t cla, uint8_t ins, uint8_t p1, uint8_t p2,
+                                                const uint8_t * _Nullable data, size_t dataLen,
+                                                BOOL hasLe, uint8_t le, uint16_t * _Nullable innerSWOut);
+
+static NSData * _Nullable readProtectedEFWithSender(NFCForgeSMSendBlock smSend,
+                                                    uint16_t fid,
+                                                    size_t maxBytes,
+                                                    void (^ _Nullable onChunk)(size_t got, size_t total)) {
     uint8_t fidBytes[2] = { (uint8_t)(fid >> 8), (uint8_t)(fid & 0xFF) };
     uint16_t sw = 0;
-    smSendAPDU(sess, tx, 0x00, 0xA4, 0x02, 0x0C, fidBytes, 2, NO, 0, &sw);
+    smSend(0x00, 0xA4, 0x02, 0x0C, fidBytes, 2, NO, 0, &sw);
     if (sw != 0x9000) return nil;
 
-    NSData *hdr = smSendAPDU(sess, tx, 0x00, 0xB0, 0x00, 0x00, NULL, 0, YES, 0x04, &sw);
+    NSData *hdr = smSend(0x00, 0xB0, 0x00, 0x00, NULL, 0, YES, 0x04, &sw);
     if (sw != 0x9000 || hdr.length < 2) return nil;
 
     size_t total = parseTLVTotalLength((const uint8_t *)hdr.bytes, hdr.length);
@@ -645,15 +649,115 @@ static NSData * _Nullable readProtectedEF(nfc_bac_session_t *sess,
     NSMutableData *out = [NSMutableData dataWithData:hdr];
     while (out.length < total) {
         size_t rem = total - out.length;
-        uint8_t chunk = (uint8_t)MIN(rem, (size_t)0xDF); // 223B safe for 3DES SM short APDU
+        uint8_t chunk = (uint8_t)MIN(rem, (size_t)0xD0); // Safe for both 3DES-SM and AES-SM short APDU
         uint16_t off = (uint16_t)out.length;
-        NSData *part = smSendAPDU(sess, tx, 0x00, 0xB0, (uint8_t)(off >> 8), (uint8_t)(off & 0xFF), NULL, 0, YES, chunk, &sw);
+        NSData *part = smSend(0x00, 0xB0, (uint8_t)(off >> 8), (uint8_t)(off & 0xFF), NULL, 0, YES, chunk, &sw);
         if (!part.length || (sw != 0x9000 && (sw & 0xFF00) != 0x6200)) break;
         [out appendData:part];
         if (onChunk) onChunk(out.length, total);
         if (part.length < chunk) break;
     }
     return out;
+}
+
+static BOOL performPACEHandshake(const nfc_pace_info_t *info,
+                                 NSString *docNumber, NSString *dobYYMMDD, NSString *expYYMMDD,
+                                 NFCForgeRawTransceiveBlock tx,
+                                 void (^ _Nullable progress)(NSString *),
+                                 nfc_aes_sm_session_t *aesSess) {
+    uint8_t kPi[32] = {0};
+    if (!nfc_pace_derive_kpi(docNumber.UTF8String, dobYYMMDD.UTF8String, expYYMMDD.UTF8String, info->cipherKeyLen, kPi)) {
+        return NO;
+    }
+    if (progress) progress([NSString stringWithFormat:@"正在尝试 %@ 握手 (MSE:SET AT)…", [NSString stringWithUTF8String:info->name]]);
+
+    // 1. MSE:SET AT (00 22 C1 A4 <lc> 80 <oidLen> <oid> 83 01 01 84 01 <paramId>)
+    uint8_t mse[32];
+    size_t mp = 0;
+    mse[mp++] = 0x00; mse[mp++] = 0x22; mse[mp++] = 0xC1; mse[mp++] = 0xA4;
+    size_t bodyLen = 2 + info->oidLen + 3 + 3;
+    mse[mp++] = (uint8_t)bodyLen;
+    mse[mp++] = 0x80; mse[mp++] = (uint8_t)info->oidLen;
+    memcpy(mse + mp, info->oid, info->oidLen); mp += info->oidLen;
+    mse[mp++] = 0x83; mse[mp++] = 0x01; mse[mp++] = 0x01; // Password ref = MRZ (0x01)
+    mse[mp++] = 0x84; mse[mp++] = 0x01; mse[mp++] = (uint8_t)info->paramId;
+    uint16_t sw = 0;
+    sendAPDU(tx, mse, mp, &sw);
+    if (sw != 0x9000) return NO;
+
+    // 2. GA Step 1: Request encrypted nonce z (10 86 00 00 02 7C 00 00)
+    static const uint8_t ga1[8] = { 0x10, 0x86, 0x00, 0x00, 0x02, 0x7C, 0x00, 0x00 };
+    NSData *r1 = sendAPDU(tx, ga1, sizeof(ga1), &sw);
+    if (sw != 0x9000 || r1.length < 18) return NO;
+    NSMutableDictionary<NSNumber *, NSData *> *t1 = [NSMutableDictionary dictionary];
+    collectTLVTags((const uint8_t *)r1.bytes, r1.length, t1, 0);
+    NSData *zData = t1[@(0x80)];
+    if (!zData.length || (zData.length % 16) != 0 || zData.length > 32) return NO;
+    uint8_t iv0[16] = {0}, sBuf[32] = {0};
+    if (nfc_aes_cbc_decrypt(kPi, info->cipherKeyLen, iv0, (const uint8_t *)zData.bytes, zData.length, sBuf) != 0) return NO;
+
+    // 3. GA Step 2: Map Nonce (send PubA = privA * G, receive PubIC_map)
+    if (progress) progress(@"PACE Step 2/4：正在执行椭圆曲线 Generic Mapping…");
+    nfc_ec_curve_id_t curve = (nfc_ec_curve_id_t)info->paramId;
+    uint8_t G[65], privA[32], pubA[65];
+    arc4random_buf(privA, 32); privA[0] &= 0x3F; privA[31] |= 0x01;
+    if (!nfc_ec_get_generator(curve, G) || !nfc_ec_point_mul(curve, privA, G, pubA)) return NO;
+
+    uint8_t ga2[80];
+    size_t p2 = 0;
+    ga2[p2++] = 0x10; ga2[p2++] = 0x86; ga2[p2++] = 0x00; ga2[p2++] = 0x00;
+    ga2[p2++] = 69; // 7C 43 81 41 <65>
+    ga2[p2++] = 0x7C; ga2[p2++] = 67;
+    ga2[p2++] = 0x81; ga2[p2++] = 65;
+    memcpy(ga2 + p2, pubA, 65); p2 += 65;
+    ga2[p2++] = 0x00;
+    NSData *r2 = sendAPDU(tx, ga2, p2, &sw);
+    if (sw != 0x9000 || r2.length < 67) return NO;
+    NSMutableDictionary<NSNumber *, NSData *> *t2 = [NSMutableDictionary dictionary];
+    collectTLVTags((const uint8_t *)r2.bytes, r2.length, t2, 0);
+    NSData *pubICMap = t2[@(0x82)];
+    if (pubICMap.length != 65) return NO;
+
+    uint8_t mappedG[65];
+    if (!nfc_pace_gm_map_generator(curve, sBuf, zData.length, privA, (const uint8_t *)pubICMap.bytes, mappedG)) return NO;
+
+    // 4. GA Step 3: Key Agreement on mapped generator G'
+    if (progress) progress(@"PACE Step 3/4：正在协商临时 ECDH 会话密钥…");
+    uint8_t privB[32], pubB[65];
+    arc4random_buf(privB, 32); privB[0] &= 0x3F; privB[31] |= 0x01;
+    if (!nfc_ec_point_mul(curve, privB, mappedG, pubB)) return NO;
+
+    uint8_t ga3[80];
+    size_t p3 = 0;
+    ga3[p3++] = 0x10; ga3[p3++] = 0x86; ga3[p3++] = 0x00; ga3[p3++] = 0x00;
+    ga3[p3++] = 69;
+    ga3[p3++] = 0x7C; ga3[p3++] = 67;
+    ga3[p3++] = 0x83; ga3[p3++] = 65;
+    memcpy(ga3 + p3, pubB, 65); p3 += 65;
+    ga3[p3++] = 0x00;
+    NSData *r3 = sendAPDU(tx, ga3, p3, &sw);
+    if (sw != 0x9000 || r3.length < 67) return NO;
+    NSMutableDictionary<NSNumber *, NSData *> *t3 = [NSMutableDictionary dictionary];
+    collectTLVTags((const uint8_t *)r3.bytes, r3.length, t3, 0);
+    NSData *pubIC2 = t3[@(0x84)];
+    if (pubIC2.length != 65) return NO;
+
+    uint8_t sharedPt[65];
+    if (!nfc_ec_point_mul(curve, privB, (const uint8_t *)pubIC2.bytes, sharedPt)) return NO;
+    uint8_t tokIFD[8], expTokIC[8];
+    if (!nfc_pace_derive_session(info, sharedPt + 1, pubB, (const uint8_t *)pubIC2.bytes, aesSess, tokIFD, expTokIC)) return NO;
+
+    // 5. GA Step 4: Mutual Authentication Token exchange (00 86 00 00 0C 7C 0A 85 08 <tokIFD> 00)
+    if (progress) progress(@"PACE Step 4/4：正在校验双向认证令牌…");
+    uint8_t ga4[18] = { 0x00, 0x86, 0x00, 0x00, 0x0C, 0x7C, 0x0A, 0x85, 0x08 };
+    memcpy(ga4 + 9, tokIFD, 8);
+    ga4[17] = 0x00;
+    NSData *r4 = sendAPDU(tx, ga4, sizeof(ga4), &sw);
+    if (sw != 0x9000 || r4.length < 10) return NO;
+    NSMutableDictionary<NSNumber *, NSData *> *t4 = [NSMutableDictionary dictionary];
+    collectTLVTags((const uint8_t *)r4.bytes, r4.length, t4, 0);
+    NSData *tokIC = t4[@(0x86)];
+    return (tokIC.length == 8 && memcmp(tokIC.bytes, expTokIC, 8) == 0);
 }
 
 static BOOL hasNonPrintableControls(NSString *s) {
@@ -791,57 +895,90 @@ static NSString * _Nullable decodePassportDate(NSData * _Nullable d) {
     if (progress) progress(@"正在选通 ICAO 9303 eMRTD 应用…");
     static const uint8_t kEmrtdAID[7] = { 0xA0, 0x00, 0x00, 0x02, 0x47, 0x10, 0x01 };
     uint16_t sw = 0;
+    __block nfc_bac_session_t bacSess;
+    __block nfc_aes_sm_session_t aesSess;
+    memset(&bacSess, 0, sizeof(bacSess));
+    memset(&aesSess, 0, sizeof(aesSess));
+    BOOL usePACE = NO;
+    NSString *authModeLabel = @"BAC (3DES Secure Messaging)";
+
     selectAID(transceive, kEmrtdAID, sizeof(kEmrtdAID), 0x0C, &sw);
-    if (sw != 0x9000) {
-        if (error) *error = [NSError errorWithDomain:@"NFCForgePassport" code:-2
-                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"未检测到 eMRTD 护照应用 (SW=%04X)", sw]}];
+    BOOL bacOK = NO;
+    if (sw == 0x9000) {
+        if (progress) progress(@"正在请求芯片随机数 (GET CHALLENGE)…");
+        uint8_t getChal[5] = { 0x00, 0x84, 0x00, 0x00, 0x08 };
+        NSData *rndIC = sendAPDU(transceive, getChal, 5, &sw);
+        if (sw == 0x9000 && rndIC.length == 8) {
+            if (progress) progress(@"正在执行 BAC 双向加密认证 (MUTUAL AUTHENTICATE)…");
+            uint8_t rndIFD[8], kIFD[16], authApdu[46];
+            arc4random_buf(rndIFD, sizeof(rndIFD));
+            arc4random_buf(kIFD, sizeof(kIFD));
+            nfc_bac_build_mutual_auth(kEnc, kMac, (const uint8_t *)rndIC.bytes, rndIFD, kIFD, authApdu);
+            NSData *authRsp = sendAPDU(transceive, authApdu, sizeof(authApdu), &sw);
+            if (sw == 0x9000 && authRsp.length == 40 &&
+                nfc_bac_complete_mutual_auth(kEnc, kMac, (const uint8_t *)rndIC.bytes, rndIFD, kIFD,
+                                             (const uint8_t *)authRsp.bytes, &bacSess)) {
+                bacOK = YES;
+            }
+        }
+    }
+
+    // Automatic PACE-ECDH-GM-AES fallback for newer PACE-only ePassports / EU ID cards
+    if (!bacOK && cardAccess.length > 0) {
+        nfc_pace_info_t paceInfo;
+        if (nfc_icao_parse_pace_info((const uint8_t *)cardAccess.bytes, cardAccess.length, &paceInfo)) {
+            if (performPACEHandshake(&paceInfo, docNumber, dobYYMMDD, expYYMMDD, transceive, progress, &aesSess)) {
+                usePACE = YES;
+                authModeLabel = [NSString stringWithUTF8String:paceInfo.name] ?: @"PACE-ECDH-GM (AES-SM)";
+                // Select eMRTD AID inside AES Secure Messaging channel
+                uint8_t wBuf[128], pBuf[64];
+                int wLen = nfc_aes_sm_wrap_apdu(&aesSess, 0x00, 0xA4, 0x04, 0x0C, kEmrtdAID, sizeof(kEmrtdAID), false, 0, wBuf, sizeof(wBuf));
+                if (wLen > 0) {
+                    uint16_t osw = 0, isw = 0;
+                    NSData *sr = sendAPDU(transceive, wBuf, (size_t)wLen, &osw);
+                    if (sr.length) nfc_aes_sm_unwrap_response(&aesSess, (const uint8_t *)sr.bytes, sr.length, pBuf, sizeof(pBuf), &isw);
+                }
+            }
+        }
+    }
+
+    if (!bacOK && !usePACE) {
+        NSString *hint = (sw == 0x6300) ? @"BAC/PACE 认证被拒 (SW=6300)：请核对证件号、出生日期与有效期是否完全正确"
+                                        : [NSString stringWithFormat:@"电子证件认证失败 (SW=%04X)", sw];
+        if (error) *error = [NSError errorWithDomain:@"NFCForgePassport" code:-4 userInfo:@{NSLocalizedDescriptionKey: hint}];
         return NO;
     }
 
-    if (progress) progress(@"正在请求芯片随机数 (GET CHALLENGE)…");
-    uint8_t getChal[5] = { 0x00, 0x84, 0x00, 0x00, 0x08 };
-    NSData *rndIC = sendAPDU(transceive, getChal, 5, &sw);
-    if (sw != 0x9000 || rndIC.length != 8) {
-        if (error) *error = [NSError errorWithDomain:@"NFCForgePassport" code:-3
-                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"GET CHALLENGE 失败 (SW=%04X，证件可能仅支持纯 PACE)", sw]}];
-        return NO;
-    }
+    NFCForgeSMSendBlock smSender = ^NSData * _Nullable (uint8_t cla, uint8_t ins, uint8_t p1, uint8_t p2,
+                                                        const uint8_t *data, size_t dataLen,
+                                                        BOOL hasLe, uint8_t le, uint16_t *innerSWOut) {
+        if (!usePACE) {
+            return smSendAPDU(&bacSess, transceive, cla, ins, p1, p2, data, dataLen, hasLe, le, innerSWOut);
+        }
+        uint8_t wrapped[320], plain[512];
+        int wLen = nfc_aes_sm_wrap_apdu(&aesSess, cla, ins, p1, p2, data, dataLen, hasLe ? true : false, le, wrapped, sizeof(wrapped));
+        if (wLen <= 0) return nil;
+        uint16_t outerSW = 0, innerSW = 0;
+        NSData *smResp = sendAPDU(transceive, wrapped, (size_t)wLen, &outerSW);
+        if (!smResp.length) return nil;
+        int pLen = nfc_aes_sm_unwrap_response(&aesSess, (const uint8_t *)smResp.bytes, smResp.length, plain, sizeof(plain), &innerSW);
+        if (pLen < 0) return nil;
+        if (innerSWOut) *innerSWOut = innerSW;
+        return [NSData dataWithBytes:plain length:(size_t)pLen];
+    };
 
-    if (progress) progress(@"正在执行 BAC 双向加密认证 (MUTUAL AUTHENTICATE)…");
-    uint8_t rndIFD[8], kIFD[16], authApdu[46];
-    arc4random_buf(rndIFD, sizeof(rndIFD));
-    arc4random_buf(kIFD, sizeof(kIFD));
-    nfc_bac_build_mutual_auth(kEnc, kMac, (const uint8_t *)rndIC.bytes, rndIFD, kIFD, authApdu);
-
-    NSData *authRsp = sendAPDU(transceive, authApdu, sizeof(authApdu), &sw);
-    if (sw != 0x9000 || authRsp.length != 40) {
-        NSString *hint = (sw == 0x6300) ? @"BAC 认证被拒 (SW=6300)：请核对证件号、出生日期与有效期是否完全正确"
-                                        : [NSString stringWithFormat:@"BAC 双向认证失败 (SW=%04X)", sw];
-        if (error) *error = [NSError errorWithDomain:@"NFCForgePassport" code:-4
-                                            userInfo:@{NSLocalizedDescriptionKey: hint}];
-        return NO;
-    }
-
-    nfc_bac_session_t sess;
-    memset(&sess, 0, sizeof(sess));
-    if (!nfc_bac_complete_mutual_auth(kEnc, kMac, (const uint8_t *)rndIC.bytes, rndIFD, kIFD, (const uint8_t *)authRsp.bytes, &sess)) {
-        if (error) *error = [NSError errorWithDomain:@"NFCForgePassport" code:-5
-                                            userInfo:@{NSLocalizedDescriptionKey: @"BAC 响应 MAC 或随机数校验失败"}];
-        return NO;
-    }
-
-    if (progress) progress(@"BAC 加密通道已建立！正在读取 EF.COM 与 DG1 资料…");
-    NSData *efCom = readProtectedEF(&sess, transceive, 0x011E, 256, nil);
+    if (progress) progress([NSString stringWithFormat:@"%@ 加密通道已建立！正在读取 EF.COM 与 DG1…", usePACE ? @"PACE" : @"BAC"]);
+    NSData *efCom = readProtectedEFWithSender(smSender, 0x011E, 256, nil);
     char comBuf[256] = "未知";
     if (efCom.length > 0) nfc_icao_parse_com((const uint8_t *)efCom.bytes, efCom.length, comBuf, sizeof(comBuf));
 
-    NSData *dg1Data = readProtectedEF(&sess, transceive, 0x0101, 512, nil);
+    NSData *dg1Data = readProtectedEFWithSender(smSender, 0x0101, 512, nil);
     nfc_icao_dg1_t dg1;
     memset(&dg1, 0, sizeof(dg1));
     BOOL hasDG1 = dg1Data.length > 0 && nfc_icao_parse_dg1((const uint8_t *)dg1Data.bytes, dg1Data.length, &dg1);
 
     if (progress) progress(@"正在读取 DG2 芯片高清证件人像照片（请保持贴稳）…");
-    NSData *dg2Data = readProtectedEF(&sess, transceive, 0x0102, 65536, ^(size_t got, size_t total) {
+    NSData *dg2Data = readProtectedEFWithSender(smSender, 0x0102, 65536, ^(size_t got, size_t total) {
         if (progress && total > 0 && (got == total || (got % 2048) < 230)) {
             progress([NSString stringWithFormat:@"正在读取 DG2 人像：%zu / %zu 字节 (%zu%%)…", got, total, (got * 100) / total]);
         }
@@ -853,13 +990,13 @@ static NSString * _Nullable decodePassportDate(NSData * _Nullable d) {
         char fmtBuf[16] = {0};
         if (nfc_icao_extract_dg2_image((const uint8_t *)dg2Data.bytes, dg2Data.length, &imgPtr, &imgLen, fmtBuf, sizeof(fmtBuf))) {
             entry.portraitData = [NSData dataWithBytes:imgPtr length:imgLen];
-            imgFmt = [NSString stringWithFormat:@"%s (%zu 字节)", fmtBuf, imgLen];
+            imgFmt = [NSString stringWithFormat:@"%@ (%zu 字节)", [NSString stringWithUTF8String:fmtBuf] ?: @"IMG", imgLen];
         }
     }
 
     // Optional DG11 (Additional personal details: local full name 5F0E / 5F0F, birthplace 5F11, full DOB 5F2B)
-    if (progress) progress(@"正在读取可选附加信息 DG11 / DG12 与安全签名 EF.SOD…");
-    NSData *dg11Data = readProtectedEF(&sess, transceive, 0x010B, 2048, nil);
+    if (progress) progress(@"正在读取 DG11 / DG12 / DG15 与安全签名 EF.SOD 并校验哈希…");
+    NSData *dg11Data = readProtectedEFWithSender(smSender, 0x010B, 2048, nil);
     NSString *localName = nil, *birthPlace = nil, *fullDOB11 = nil;
     if (dg11Data.length > 0) {
         NSMutableDictionary<NSNumber *, NSData *> *t11 = [NSMutableDictionary dictionary];
@@ -871,7 +1008,7 @@ static NSString * _Nullable decodePassportDate(NSData * _Nullable d) {
     }
 
     // Optional DG12 (Document details: issuing authority 5F19, issue date 5F26)
-    NSData *dg12Data = readProtectedEF(&sess, transceive, 0x010C, 2048, nil);
+    NSData *dg12Data = readProtectedEFWithSender(smSender, 0x010C, 2048, nil);
     NSString *issuerAuth = nil, *issueDate = nil;
     if (dg12Data.length > 0) {
         NSMutableDictionary<NSNumber *, NSData *> *t12 = [NSMutableDictionary dictionary];
@@ -880,8 +1017,32 @@ static NSString * _Nullable decodePassportDate(NSData * _Nullable d) {
         if (t12[@(0x5F26)]) issueDate = decodePassportDate(t12[@(0x5F26)]);
     }
 
-    // Optional EF.SOD (011D)
-    NSData *sodData = readProtectedEF(&sess, transceive, 0x011D, 8192, nil);
+    // Optional DG15 (Active Authentication Public Key)
+    NSData *dg15Data = readProtectedEFWithSender(smSender, 0x010F, 2048, nil);
+    char dg15Desc[128] = {0};
+    if (dg15Data.length > 0) nfc_icao_describe_dg15((const uint8_t *)dg15Data.bytes, dg15Data.length, dg15Desc, sizeof(dg15Desc));
+    NSString *dg15Str = dg15Desc[0] ? [NSString stringWithUTF8String:dg15Desc] : nil;
+
+    // Optional EF.SOD (011D) + Local Hash Integrity Verification
+    NSData *sodData = readProtectedEFWithSender(smSender, 0x011D, 8192, nil);
+    NSString *sodVerifyStr = sodData.length ? [NSString stringWithFormat:@"已读取 (%lu 字节 CMS/PKCS#7)", (unsigned long)sodData.length] : @"未读取";
+    if (sodData.length > 0) {
+        nfc_dg_blob_t blobs[5];
+        size_t bc = 0;
+        if (dg1Data.length)  blobs[bc++] = (nfc_dg_blob_t){ 1,  (const uint8_t *)dg1Data.bytes,  dg1Data.length };
+        if (dg2Data.length)  blobs[bc++] = (nfc_dg_blob_t){ 2,  (const uint8_t *)dg2Data.bytes,  dg2Data.length };
+        if (dg11Data.length) blobs[bc++] = (nfc_dg_blob_t){ 11, (const uint8_t *)dg11Data.bytes, dg11Data.length };
+        if (dg12Data.length) blobs[bc++] = (nfc_dg_blob_t){ 12, (const uint8_t *)dg12Data.bytes, dg12Data.length };
+        if (dg15Data.length) blobs[bc++] = (nfc_dg_blob_t){ 15, (const uint8_t *)dg15Data.bytes, dg15Data.length };
+        nfc_sod_verify_result_t vr;
+        if (nfc_icao_verify_sod((const uint8_t *)sodData.bytes, sodData.length, blobs, bc, &vr) && vr.checked > 0) {
+            NSString *alg = [NSString stringWithUTF8String:vr.hashAlg] ?: @"HASH";
+            NSString *det = [NSString stringWithUTF8String:vr.detail] ?: @"";
+            sodVerifyStr = [NSString stringWithFormat:@"%@ %d/%d 哈希一致 (%@): %@ (%lu B)",
+                            (vr.matched == vr.checked) ? @"✅" : @"⚠️",
+                            vr.matched, vr.checked, alg, det, (unsigned long)sodData.length];
+        }
+    }
 
     // Populate entry (always convert UTF-8 C buffers via stringWithUTF8String:, never %s!)
     NSString *docTypeStr = (hasDG1 && dg1.docType[0]) ? ([NSString stringWithUTF8String:dg1.docType] ?: @"P") : @"P";
@@ -913,16 +1074,18 @@ static NSString * _Nullable decodePassportDate(NSData * _Nullable d) {
     if (birthPlace.length) [sum appendFormat:@"出生地 (DG11)：%@\n", birthPlace];
     if (issuerAuth.length) [sum appendFormat:@"签发机关 (DG12)：%@\n", issuerAuth];
     if (issueDate.length)  [sum appendFormat:@"签发日期 (DG12)：%@\n", issueDate];
-    [sum appendFormat:@"\n芯片人像照片 (DG2)：%@\n", imgFmt];
+    [sum appendFormat:@"\n安全通道：%@\n", authModeLabel];
+    [sum appendFormat:@"芯片人像照片 (DG2)：%@\n", imgFmt];
     [sum appendFormat:@"数据组清单 (EF.COM)：%@\n", comStr];
     [sum appendFormat:@"安全协议 (EF.CardAccess)：%@\n", caStr];
-    [sum appendFormat:@"数字签名对象 (EF.SOD)：%@\n",
-     sodData.length ? [NSString stringWithFormat:@"已读取 (%lu 字节 CMS/PKCS#7)", (unsigned long)sodData.length] : @"未读取"];
+    if (dg15Str.length) [sum appendFormat:@"芯片公钥 (DG15)：%@\n", dg15Str];
+    [sum appendFormat:@"完整性验真 (EF.SOD)：%@\n", sodVerifyStr];
     entry.parsedSummary = sum;
 
     entry.parsedFields = @{
         @"isPassport": @YES,
         @"unlocked": @YES,
+        @"authMode": authModeLabel,
         @"issuingState": stateStr,
         @"fullName": fullName,
         @"localName": localName ?: @"",
@@ -937,9 +1100,84 @@ static NSString * _Nullable decodePassportDate(NSData * _Nullable d) {
         @"portraitFormat": imgFmt,
         @"comList": comStr,
         @"cardAccess": caStr,
+        @"dg15": dg15Str ?: @"",
+        @"sodVerify": sodVerifyStr,
         @"sodBytes": @(sodData.length)
     };
     return YES;
+}
+
+#pragma mark - AID Enumerator (35+ Real-World ISO 7816-4 AIDs)
+
++ (NSArray<NSDictionary<NSString *, NSString *> *> *)enumerateAIDsWithTransceive:(NFCForgeRawTransceiveBlock)transceive
+                                                                        progress:(nullable void (^)(NSString *))progress {
+    if (!transceive) return @[];
+    NSArray<NSArray<NSString *> *> *catalog = @[
+        @[@"EMV PPSE (非接支付目录)",          @"325041592E5359532E4444463031"],
+        @[@"PBOC PSE (接触/传统支付目录)",     @"315041592E5359532E4444463031"],
+        @[@"银联借记卡 (UnionPay Debit)",      @"A000000333010101"],
+        @[@"银联贷记卡 (UnionPay Credit)",     @"A000000333010102"],
+        @[@"银联准贷记卡 (Quasi-Credit)",      @"A000000333010103"],
+        @[@"银联电子现金 (PBOC E-Cash)",       @"A000000333010106"],
+        @[@"Visa 借/贷记 (Visa Classic)",      @"A0000000031010"],
+        @[@"Visa Electron",                    @"A0000000032010"],
+        @[@"Mastercard",                       @"A0000000041010"],
+        @[@"Maestro",                          @"A0000000043060"],
+        @[@"American Express",                 @"A00000002501"],
+        @[@"JCB",                              @"A0000000651010"],
+        @[@"中国交通联合 (T-Union)",           @"A000000632010105"],
+        @[@"住建部城建通 (MoHURD Transit)",    @"A00000000386980701"],
+        @[@"北京一卡通 (BMAC)",                @"9156000014010001"],
+        @[@"上海公共交通卡 (SPTC)",            @"A00000000386980702"],
+        @[@"深圳通 (Shenzhen Tong)",           @"535A542E57414C4C45542E454E56"],
+        @[@"岭南通 / 羊城通",                  @"5943542E55534552"],
+        @[@"武汉通",                           @"4150312E5748435443"],
+        @[@"ICAO 9303 电子护照 (eMRTD)",       @"A0000002471001"],
+        @[@"NFC Forum Type 4 NDEF",            @"D2760000850101"],
+        @[@"MIFARE DESFire NDEF",              @"D2760000850100"],
+        @[@"FIDO2 / CTAP2 安全密钥",           @"A0000006472F0001"],
+        @[@"FIDO U2F",                         @"A0000005272001"],
+        @[@"YubiKey OATH",                     @"A0000005272101"],
+        @[@"YubiKey Management",               @"A000000527471117"],
+        @[@"OpenPGP Smart Card",               @"D27600012401"],
+        @[@"NIST PIV 身份卡",                  @"A000000308000010000100"],
+        @[@"GlobalPlatform ISD (v2.1+)",       @"A0000001510000"],
+        @[@"GlobalPlatform ISD (Visa OP)",     @"A000000003000000"],
+        @[@"GlobalPlatform CASD",              @"A000000151535041"],
+        @[@"Apple Pay VAS",                    @"4F53452E5641532E3031"],
+        @[@"CCC Digital Car Key",              @"A000000809434343444B417631"],
+        @[@"ISO 18013-5 mDL 移动驾照",         @"A0000002480400"],
+        @[@"中国社保卡 (PBOC SSSE)",           @"7378312E73682EC9E7BBE1B1A3D5CF"]
+    ];
+
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *hits = [NSMutableArray array];
+    for (NSUInteger i = 0; i < catalog.count; i++) {
+        NSString *name = catalog[i][0];
+        NSString *aidHex = catalog[i][1];
+        NSData *aid = [NFCForgeClient dataFromHexString:aidHex];
+        if (!aid.length) continue;
+        uint16_t sw = 0;
+        NSData *fci = selectAID(transceive, (const uint8_t *)aid.bytes, aid.length, 0x00, &sw);
+        if (sw == 0x9000 || sw == 0x6283 || sw == 0x6982 || (sw & 0xFF00) == 0x6100) {
+            NSString *lbl = @"";
+            if (fci.length > 2) {
+                NSMutableDictionary<NSNumber *, NSData *> *t = [NSMutableDictionary dictionary];
+                collectTLVTags((const uint8_t *)fci.bytes, fci.length, t, 0);
+                NSData *ld = t[@(0x50)] ?: t[@(0x9F12)];
+                if (ld.length) lbl = decodePassportText(ld) ?: @"";
+            }
+            NSDictionary *row = @{
+                @"name": name,
+                @"aid": aidHex,
+                @"sw": [NSString stringWithFormat:@"%04X", sw],
+                @"label": lbl,
+                @"fciHex": fci.length ? [NFCForgeClient hexStringFromData:fci spaced:NO] : @""
+            };
+            [hits addObject:row];
+            if (progress) progress([NSString stringWithFormat:@"命中 [%04X] %@ (%@)%@", sw, name, aidHex, lbl.length ? [NSString stringWithFormat:@" · %@", lbl] : @""]);
+        }
+    }
+    return hits;
 }
 
 @end

@@ -18,7 +18,13 @@
 @property (nonatomic, strong) UITextView *rulesView;
 @property (nonatomic, strong) UIButton *startStopBtn;
 @property (nonatomic, strong) UITextView *logView;
+@property (nonatomic, strong) UISegmentedControl *timerSeg;
+@property (nonatomic, strong, nullable) NSTimer *autoStopTimer;
+@property (nonatomic) NSInteger remainingSeconds;
 @property (nonatomic, strong, nullable) NFCForgeTagEntry *pendingEntry;
+@property (nonatomic) BOOL pendingAutoStart;
+@property (nonatomic) NSInteger pendingAutoStopSeconds;
+@property (nonatomic, copy, nullable) NSString *loadedCardName;
 @property (nonatomic) BOOL emulating;
 @end
 
@@ -88,6 +94,15 @@
     [chips addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"随机 7B UID" color:[NFCForgeTheme accentBlue] target:self action:@selector(fillRandomUID7)]];
     [chips addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"随机 4B UID" color:[NFCForgeTheme accentPurple] target:self action:@selector(fillRandomUID4)]];
     [chips addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"FeliCa 88B4" color:[NFCForgeTheme accentAmber] target:self action:@selector(fillFeliCaPreset)]];
+    [chips addArrangedSubview:[NFCForgeTheme makeChipButtonWithTitle:@"快捷指令链接" color:[NFCForgeTheme accentEmerald] target:self action:@selector(copyShortcutURL)]];
+
+    // Auto-stop timer selector (restores Apple Wallet automatically after N seconds)
+    UILabel *tLbl = [[UILabel alloc] init];
+    tLbl.text = @"自动停止倒计时（停止后自动恢复 Apple 钱包）";
+    tLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    tLbl.textColor = [UIColor secondaryLabelColor];
+    self.timerSeg = [[UISegmentedControl alloc] initWithItems:@[@"不限时", @"15 秒", @"30 秒", @"60 秒"]];
+    self.timerSeg.selectedSegmentIndex = 2; // Default 30s safe auto-restore!
 
     // Context switch row
     UIStackView *swRow = [[UIStackView alloc] init];
@@ -115,6 +130,8 @@
     [paramStack addArrangedSubview:self.field3];
     [paramStack addArrangedSubview:chips];
     [paramStack addArrangedSubview:swRow];
+    [paramStack addArrangedSubview:tLbl];
+    [paramStack addArrangedSubview:self.timerSeg];
 
     [root addArrangedSubview:[NFCForgeTheme makeSectionCardWithTitle:@"模拟参数配置"
                                                            iconName:@"slider.horizontal.3"
@@ -168,17 +185,97 @@
     [self modeChanged];
 
     if (self.pendingEntry) {
-        [self applyTagEntry:self.pendingEntry];
+        NFCForgeTagEntry *e = self.pendingEntry;
+        BOOL autoGo = self.pendingAutoStart;
+        NSInteger secs = self.pendingAutoStopSeconds;
         self.pendingEntry = nil;
+        self.pendingAutoStart = NO;
+        [self applyTagEntry:e];
+        if (autoGo) {
+            [self selectTimerSeconds:secs];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (!self.emulating) [self toggleEmulation];
+            });
+        }
+    }
+}
+
+- (void)selectTimerSeconds:(NSInteger)secs {
+    if (secs <= 0) self.timerSeg.selectedSegmentIndex = 0;
+    else if (secs <= 15) self.timerSeg.selectedSegmentIndex = 1;
+    else if (secs <= 30) self.timerSeg.selectedSegmentIndex = 2;
+    else self.timerSeg.selectedSegmentIndex = 3;
+}
+
+- (NSInteger)selectedTimerSeconds {
+    switch (self.timerSeg.selectedSegmentIndex) {
+        case 1: return 15;
+        case 2: return 30;
+        case 3: return 60;
+        default: return 0;
     }
 }
 
 - (void)preloadTagEntryForEmulation:(NFCForgeTagEntry *)entry {
     if (!self.isViewLoaded) {
         self.pendingEntry = entry;
+        self.pendingAutoStart = NO;
         return;
     }
     [self applyTagEntry:entry];
+}
+
+- (void)preloadAndStartEmulationForEntry:(NFCForgeTagEntry *)entry autoStopSeconds:(NSInteger)seconds {
+    if (!self.isViewLoaded) {
+        self.pendingEntry = entry;
+        self.pendingAutoStart = YES;
+        self.pendingAutoStopSeconds = seconds;
+        return;
+    }
+    if (self.emulating) [self toggleEmulation];
+    [self applyTagEntry:entry];
+    [self selectTimerSeconds:seconds];
+    [self toggleEmulation];
+}
+
+- (void)copyShortcutURL {
+    NSInteger secs = [self selectedTimerSeconds];
+    NSString *urlStr = nil;
+    if (self.loadedCardName.length > 0) {
+        NSString *enc = [self.loadedCardName stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+        urlStr = [NSString stringWithFormat:@"nfcforge://emulate?name=%@&seconds=%ld", enc, (long)(secs ?: 30)];
+    } else {
+        NSString *uid = self.field1.text.length ? self.field1.text : @"04112233445566";
+        urlStr = [NSString stringWithFormat:@"nfcforge://emulate?uid=%@&seconds=%ld", uid, (long)(secs ?: 30)];
+    }
+    [UIPasteboard generalPasteboard].string = urlStr;
+    [NFCForgeTheme hapticSuccess];
+    [self appendLog:[NSString stringWithFormat:@"[已复制快捷指令链接] %@（可在 iOS 快捷指令用「打开 URL」一键触发）", urlStr]];
+}
+
+- (void)stopAutoTimer {
+    [self.autoStopTimer invalidate];
+    self.autoStopTimer = nil;
+    self.remainingSeconds = 0;
+}
+
+- (void)startAutoTimerIfNeeded {
+    [self stopAutoTimer];
+    NSInteger secs = [self selectedTimerSeconds];
+    if (secs <= 0) return;
+    self.remainingSeconds = secs;
+    self.liveCard.statusText = [NSString stringWithFormat:@"模拟中 · %lds", (long)self.remainingSeconds];
+    __weak typeof(self) weakSelf = self;
+    self.autoStopTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+        if (!weakSelf || !weakSelf.emulating) { [t invalidate]; return; }
+        weakSelf.remainingSeconds--;
+        if (weakSelf.remainingSeconds <= 0) {
+            [weakSelf appendLog:@"[倒计时结束，自动停止模拟并恢复 Apple 钱包]"];
+            [weakSelf toggleEmulation];
+        } else {
+            weakSelf.liveCard.statusText = [NSString stringWithFormat:@"模拟中 · %lds", (long)weakSelf.remainingSeconds];
+        }
+    }];
 }
 
 - (void)applyTagEntry:(NFCForgeTagEntry *)e {
@@ -205,6 +302,7 @@
         [self modeChanged];
         self.field1.text = e.uidHex.length ? e.uidHex : @"04112233445566";
     }
+    self.loadedCardName = e.name;
     self.liveCard.cardTitle = e.name.length ? [NSString stringWithFormat:@"模拟 · %@", e.name] : @"自定义卡模拟";
     [self updateLiveCardPreview];
     [NFCForgeTheme hapticLight];
@@ -395,6 +493,7 @@
 - (void)toggleEmulation {
     [self.view endEditing:YES];
     if (self.emulating) {
+        [self stopAutoTimer];
         [[NFCForgeClient sharedClient] stopEmulation];
         self.emulating = NO;
         [self updateButtonState];
@@ -413,7 +512,9 @@
         dispatch_async(dispatch_get_main_queue(), ^{
             if (started) {
                 [NFCForgeTheme hapticSuccess];
+                [weakSelf startAutoTimerIfNeeded];
             } else {
+                [weakSelf stopAutoTimer];
                 weakSelf.emulating = NO;
                 [weakSelf updateButtonState];
                 [NFCForgeTheme hapticError];
